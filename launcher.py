@@ -19,8 +19,8 @@ PER_PAGE = 10
 W, H = 640, 480
 WIPE_SECONDS = 0.7  # sayfa gecis suresi; buyutursen efekt yavaslar
 BLANK = "black"  # acilistaki bos ekran
-SETTLE_SECONDS = 0.5   # oyun tam ekran olduktan sonra perdenin bekleme suresi
-CURTAIN_SECONDS = 4.0  # tam ekran algilanamazsa perde en gec bu surede kalkar
+SETTLE_SECONDS = 0.5   # oyun yerine oturduktan sonra perdenin bekleme suresi
+CURTAIN_SECONDS = 4.0  # oyun penceresi algilanamazsa perde en gec bu surede kalkar
 # Ilk bulunan font kullanilir: once Windows, sonra Linux karsiligi
 FONTS = {
     "title": ("arialbd.ttf", "LiberationSans-Bold.ttf"),
@@ -140,6 +140,50 @@ def game_is_fullscreen(pid):
 
     user32.EnumWindows(callback_type(visit), 0)
     return bool(found)
+
+
+def window_rect(root):
+    """Launcher penceresinin cerceve dahil (x, y, genislik, yukseklik) degeri."""
+    if sys.platform == "win32":
+        import ctypes
+        from ctypes import wintypes
+        user32 = ctypes.windll.user32
+        r = wintypes.RECT()
+        window = user32.GetAncestor(root.winfo_id(), 2)  # GA_ROOT
+        if user32.GetWindowRect(window, ctypes.byref(r)):
+            return r.left, r.top, r.right - r.left, r.bottom - r.top
+    return root.winfo_rootx(), root.winfo_rooty(), root.winfo_width(), root.winfo_height()
+
+
+def place_game_window(pid, rect):
+    """Emulatorun ana penceresini verilen yere ve boyuta getirir. Bulursa True."""
+    if sys.platform != "win32":
+        return False
+    import ctypes
+    from ctypes import wintypes
+    user32 = ctypes.windll.user32
+    callback_type = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    found = []
+
+    def visit(window, _):
+        owner = wintypes.DWORD()
+        user32.GetWindowThreadProcessId(window, ctypes.byref(owner))
+        # sahibi olmayan gorunur pencere = ana pencere (diyaloglar elenir)
+        if (owner.value == pid and user32.IsWindowVisible(window)
+                and not user32.GetWindow(window, 4)):
+            r = wintypes.RECT()
+            user32.GetWindowRect(window, ctypes.byref(r))
+            found.append(((r.right - r.left) * (r.bottom - r.top), window))
+        return True
+
+    user32.EnumWindows(callback_type(visit), 0)
+    if not found:
+        return False
+    window = max(found, key=lambda item: item[0])[1]
+    if user32.IsZoomed(window):
+        user32.ShowWindow(window, 9)  # buyutulmusse once normale al
+    user32.SetWindowPos(window, None, *rect, 0x0004 | 0x0010)  # sira ve odak degismesin
+    return True
 
 
 class Launcher:
@@ -301,10 +345,13 @@ class Launcher:
         if not EMULATOR.is_file():
             messagebox.showerror("Hata", f"Mesen.exe bulunamadı:\n{EMULATOR}")
             return
+        # launcher pencereliyse oyun da ayni yer ve boyutta acilir
+        self.game_rect = None if self.fullscreen else window_rect(self.root)
+        options = ["/fullscreen"] if self.fullscreen else []
         self.cover()
         try:
             self.process = subprocess.Popen(
-                [str(EMULATOR), "/fullscreen", str(self.games[self.index])], cwd=str(BASE))
+                [str(EMULATOR), *options, str(self.games[self.index])], cwd=str(BASE))
         except OSError as error:
             self.uncover()
             messagebox.showerror("Hata", f"Oyun açılamadı:\n{error}")
@@ -317,12 +364,17 @@ class Launcher:
         """Emulator pencereden tam ekrana gecerken gorunmesin diye siyah perde."""
         curtain = tk.Toplevel(self.root, bg="black", cursor="none")
         curtain.overrideredirect(True)
-        curtain.geometry(f"{curtain.winfo_screenwidth()}x{curtain.winfo_screenheight()}+0+0")
+        if self.game_rect:
+            x, y, width, height = self.game_rect
+        else:
+            x, y = 0, 0
+            width, height = curtain.winfo_screenwidth(), curtain.winfo_screenheight()
+        curtain.geometry(f"{width}x{height}+{x}+{y}")
         curtain.attributes("-topmost", True)
         curtain.update()  # emulator baslamadan once ekrana cizilsin
         self.curtain = curtain
         self.covered_at = time.monotonic()
-        self.fullscreen_at = None
+        self.ready_at = None  # oyun penceresi yerine oturdugu an
 
     def uncover(self):
         if self.curtain:
@@ -331,9 +383,14 @@ class Launcher:
 
     def check_curtain(self):
         now = time.monotonic()
-        if self.fullscreen_at is None and game_is_fullscreen(self.process.pid):
-            self.fullscreen_at = now
-        settled = self.fullscreen_at is not None and now - self.fullscreen_at >= SETTLE_SECONDS
+        if self.game_rect:
+            # Mesen acilirken boyutunu kendi degistirebilir, perde kalkana kadar tekrarla
+            ready = place_game_window(self.process.pid, self.game_rect)
+        else:
+            ready = game_is_fullscreen(self.process.pid)
+        if ready and self.ready_at is None:
+            self.ready_at = now
+        settled = self.ready_at is not None and now - self.ready_at >= SETTLE_SECONDS
         if settled or now - self.covered_at >= CURTAIN_SECONDS:
             self.uncover()
 
