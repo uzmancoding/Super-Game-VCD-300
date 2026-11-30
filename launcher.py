@@ -92,7 +92,6 @@ class Launcher:
         self.root = root
         self.games = load_games(ROMS)
         self.index = 0
-        self.typed = ""
         self.backgrounds = load_backgrounds(BACKGROUNDS)
         self.cache = None  # (resim no, boyut, hazir resim)
         self.process = None
@@ -154,9 +153,8 @@ class Launcher:
             color = "#c00000" if number - 1 == self.index else "#111111"
             if number - 1 == self.index:
                 self.text(65, 133 + row * 26, "▶", 15, color)
-            self.text(84, 133 + row * 26, f"{number}.{name}", 22, color, "Times New Roman")
-        typed = f"   [{self.typed}]" if self.typed else ""
-        self.text(60, 411, f"PAGE {page + 1}{typed}", 22)
+            self.text(84, 133 + row * 26, f"{row + 1}.{name}", 22, color, "Times New Roman")
+        self.text(60, 411, f"PAGE {page + 1}", 22)
 
     def on_key(self, event):
         if self.process:  # oyun acikken menu tus dinlemez
@@ -164,16 +162,14 @@ class Launcher:
         key = event.keysym
         steps = {"Up": -1, "Down": 1, "Left": -PER_PAGE, "Right": PER_PAGE}
         if key in steps:
-            self.typed = ""
             self.index = move(self.index, steps[key], len(self.games))
         elif event.char and event.char in "0123456789":
-            self.typed = (self.typed + event.char)[-3:]
-            if 1 <= int(self.typed) <= len(self.games):
-                self.index = int(self.typed) - 1
-        elif key == "BackSpace":
-            self.typed = ""
+            # 1-9 o sayfadaki oyunu secer, 0 onuncu oyun
+            row = (int(event.char) - 1) % PER_PAGE
+            target = self.index // PER_PAGE * PER_PAGE + row
+            if target < len(self.games):
+                self.index = target
         elif key in ("Return", "KP_Enter"):
-            self.typed = ""
             self.play()
         elif key == "F11":
             self.fullscreen = not self.fullscreen
