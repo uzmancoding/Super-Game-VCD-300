@@ -32,6 +32,33 @@ def move(index, step, count):
     return (index + step) % count if count else 0
 
 
+def escape_down():
+    """Esc su an basili mi? Oyun pencerede odakliyken de calisir (sadece Windows)."""
+    if sys.platform != "win32":
+        return False
+    import ctypes
+    return bool(ctypes.windll.user32.GetAsyncKeyState(0x1B) & 0x8000)
+
+
+def close_windows(pid):
+    """Emulatore X'e basilmis gibi kapanma istegi yollar, kayitlar kaybolmaz."""
+    if sys.platform != "win32":
+        return
+    import ctypes
+    from ctypes import wintypes
+    user32 = ctypes.windll.user32
+    callback_type = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+    def visit(window, _):
+        owner = wintypes.DWORD()
+        user32.GetWindowThreadProcessId(window, ctypes.byref(owner))
+        if owner.value == pid and user32.IsWindowVisible(window):
+            user32.PostMessageW(window, 0x0010, 0, 0)  # WM_CLOSE
+        return True
+
+    user32.EnumWindows(callback_type(visit), 0)
+
+
 class Launcher:
     def __init__(self, root):
         self.root = root
@@ -100,6 +127,8 @@ class Launcher:
         self.text(W // 2, 455, "Oklar: Gez  Enter: Oyna  F5: Yenile  F11: Ekran  Esc: Çık", 11)
 
     def on_key(self, event):
+        if self.process:  # oyun acikken menu tus dinlemez
+            return
         key = event.keysym
         steps = {"Up": -1, "Down": 1, "Left": -PER_PAGE, "Right": PER_PAGE}
         if key in steps:
@@ -126,16 +155,39 @@ class Launcher:
         self.draw()
 
     def play(self):
-        if not self.games or (self.process and self.process.poll() is None):
+        if not self.games or self.process:
             return
         if not EMULATOR.is_file():
             messagebox.showerror("Hata", f"Mesen.exe bulunamadı:\n{EMULATOR}")
             return
         try:
-            self.process = subprocess.Popen([str(EMULATOR), str(self.games[self.index])],
-                                            cwd=str(BASE))
+            self.process = subprocess.Popen(
+                [str(EMULATOR), "/fullscreen", str(self.games[self.index])], cwd=str(BASE))
         except OSError as error:
             messagebox.showerror("Hata", f"Oyun açılamadı:\n{error}")
+            return
+        self.escape_was_down = escape_down()
+        self.root.withdraw()  # launcher gizlensin
+        self.root.after(100, self.watch)
+
+    def watch(self):
+        pressed = escape_down()
+        if self.process.poll() is None:
+            if pressed and not self.escape_was_down:
+                close_windows(self.process.pid)
+        elif not pressed:  # Esc birakilmadan donersek menu de kapanir
+            self.process = None
+            self.show()
+            return
+        self.escape_was_down = pressed
+        self.root.after(100, self.watch)
+
+    def show(self):
+        self.root.deiconify()
+        self.root.attributes("-fullscreen", self.fullscreen)
+        self.root.lift()
+        self.root.focus_force()
+        self.draw()
 
 
 if __name__ == "__main__":
