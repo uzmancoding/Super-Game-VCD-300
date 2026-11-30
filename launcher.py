@@ -1,15 +1,14 @@
 """Retro oyun menüsü: 'roms' klasöründeki .nes dosyalarını listeler, emülatörde açar."""
-import json
 import subprocess
 import sys
 import tkinter as tk
 from pathlib import Path
-from tkinter import filedialog, messagebox
+from tkinter import messagebox
 
-# exe olarak derlenince roms ve ayar exe'nin yaninda dursun
+# exe olarak derlenince roms ve emulator exe'nin yaninda dursun
 BASE = Path(sys.executable if getattr(sys, "frozen", False) else __file__).resolve().parent
 ROMS = BASE / "roms"
-CONFIG = BASE / "ayar.json"
+EMULATOR = BASE / "Mesen.exe"
 PER_PAGE = 10
 W, H = 640, 480
 
@@ -74,7 +73,7 @@ class Launcher:
         pages = max(1, (len(self.games) + PER_PAGE - 1) // PER_PAGE)
         self.text(W // 2, 425, f"SAYFA {self.index // PER_PAGE + 1}/{pages}   {self.typed}",
                   14, "#00e5ff")
-        self.text(W // 2, 455, "Oklar: Gez  Enter: Oyna  F2: Emülatör  F5: Yenile  Esc: Çık", 11)
+        self.text(W // 2, 455, "Oklar: Gez  Enter: Oyna  F5: Yenile  Esc: Çık", 11)
 
     def on_key(self, event):
         key = event.keysym
@@ -91,8 +90,6 @@ class Launcher:
         elif key in ("Return", "KP_Enter"):
             self.typed = ""
             self.play()
-        elif key == "F2":
-            self.choose_emulator()
         elif key == "F5":
             self.games = load_games(ROMS)
             self.index = 0
@@ -101,31 +98,15 @@ class Launcher:
             return
         self.draw()
 
-    def emulator(self):
-        try:
-            path = json.loads(CONFIG.read_text(encoding="utf-8"))["emulator"]
-        except (OSError, ValueError, KeyError, TypeError):
-            return None
-        return path if Path(path).is_file() else None
-
-    def choose_emulator(self):
-        path = filedialog.askopenfilename(title="Emülatörün .exe dosyasını seç")
-        if path:
-            try:
-                CONFIG.write_text(json.dumps({"emulator": path}), encoding="utf-8")
-            except OSError as error:
-                messagebox.showerror("Hata", f"Ayar kaydedilemedi:\n{error}")
-        return path or None
-
     def play(self):
         if not self.games or (self.process and self.process.poll() is None):
             return
-        emulator = self.emulator() or self.choose_emulator()
-        if not emulator:
+        if not EMULATOR.is_file():
+            messagebox.showerror("Hata", f"Mesen.exe bulunamadı:\n{EMULATOR}")
             return
         try:
-            self.process = subprocess.Popen([emulator, str(self.games[self.index])],
-                                            cwd=str(Path(emulator).parent))
+            self.process = subprocess.Popen([str(EMULATOR), str(self.games[self.index])],
+                                            cwd=str(BASE))
         except OSError as error:
             messagebox.showerror("Hata", f"Oyun açılamadı:\n{error}")
 
