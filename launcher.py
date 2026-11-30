@@ -1,4 +1,5 @@
 """Retro oyun menüsü: 'roms' klasöründeki .nes dosyalarını listeler, emülatörde açar."""
+import json
 import re
 import subprocess
 import sys
@@ -22,6 +23,13 @@ BLANK = "black"  # acilistaki bos ekran
 SETTLE_SECONDS = 0.5   # oyun yerine oturduktan sonra perdenin bekleme suresi
 CURTAIN_SECONDS = 4.0  # oyun penceresi algilanamazsa perde en gec bu surede kalkar
 CURSOR_HIDE_SECONDS = 2.0  # menude mouse bu kadar durursa imlec gizlenir
+# Menu tuslari Mesen'in ayar dosyasindan (NES, 1. oyuncu) okunur; Mesen'de degisince burada da degisir
+SETTINGS = EMULATOR.with_name("settings.json")
+# Bu pad dugmelerinden herhangi biri menuden oyunu baslatir (istemediklerini listeden sil)
+LAUNCH_BUTTONS = ("Start", "A", "B", "TurboA", "TurboB")
+# Ayar dosyasi yoksa ya da okunamazsa kullanilir (Mesen'in tus kodlari)
+DEFAULT_PAD = {"Up": 24, "Down": 26, "Left": 23, "Right": 25,
+               "Start": 6, "A": 62, "B": 44, "TurboA": 67, "TurboB": 69}
 # Ilk bulunan font kullanilir: once Windows, sonra Linux karsiligi
 FONTS = {
     "title": ("arialbd.ttf", "LiberationSans-Bold.ttf"),
@@ -187,10 +195,80 @@ def place_game_window(pid, rect):
     return True
 
 
+def key_names():
+    """Mesen 2'nin tus kodlari (Avalonia Key listesi) -> Tk keysym adlari."""
+    names = {
+        2: ("BackSpace",), 3: ("Tab",), 6: ("Return", "KP_Enter"), 13: ("Escape",),
+        18: ("space",), 19: ("Prior",), 20: ("Next",), 21: ("End",), 22: ("Home",),
+        23: ("Left",), 24: ("Up",), 25: ("Right",), 26: ("Down",),
+        31: ("Insert",), 32: ("Delete",),
+        116: ("Shift_L",), 117: ("Shift_R",), 118: ("Control_L",), 119: ("Control_R",),
+        120: ("Alt_L",), 121: ("Alt_R",),
+        140: ("semicolon",), 141: ("equal", "plus"), 142: ("comma",), 143: ("minus",),
+        144: ("period",), 145: ("slash",), 146: ("grave",), 149: ("bracketleft",),
+        150: ("backslash",), 151: ("bracketright",), 152: ("apostrophe",),
+    }
+    numpad = ("KP_Insert", "KP_End", "KP_Down", "KP_Next", "KP_Left",
+              "KP_Begin", "KP_Right", "KP_Home", "KP_Up", "KP_Prior")  # NumLock kapaliyken
+    for i in range(10):
+        names[34 + i] = (str(i),)  # ust siradaki rakamlar
+        names[74 + i] = (f"KP_{i}", numpad[i])  # numpad rakamlari
+    for i in range(26):
+        names[44 + i] = (chr(97 + i),)  # A-Z, Tk'de kucuk harf gelir
+    for i in range(12):
+        names[90 + i] = (f"F{i + 1}",)
+    return names
+
+
+KEY_NAMES = key_names()
+
+
+class Controls:
+    """Menu tuslarini Mesen'in settings.json dosyasindaki 1. oyuncu ayarindan okur."""
+
+    def __init__(self, path):
+        self.path = path
+        self.mtime = None
+        self.keys = {}  # Tk keysym -> "Up" / "Down" / "Left" / "Right" / "launch"
+        self.refresh()
+
+    @staticmethod
+    def build(mappings):
+        keys = {}
+        for mapping in mappings:
+            for button in ("Up", "Down", "Left", "Right", *LAUNCH_BUTTONS):
+                action = button if button in ("Up", "Down", "Left", "Right") else "launch"
+                for name in KEY_NAMES.get(mapping.get(button), ()):
+                    keys.setdefault(name, action)  # ayni tus iki yerde varsa ilki kazanir
+        return keys
+
+    def refresh(self):
+        """Ayar dosyasi degistiyse tuslari yeniden okur (Mesen'de degisiklik anlik yansir)."""
+        try:
+            mtime = self.path.stat().st_mtime
+        except OSError:
+            mtime = None
+        if mtime is not None and mtime == self.mtime:
+            return
+        try:
+            data = json.loads(self.path.read_text(encoding="utf-8-sig"))
+            keys = self.build([data["Nes"]["Port1"][f"Mapping{n}"] for n in range(1, 5)])
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            if self.keys and mtime is not None:
+                return  # Mesen yazarken yarim okunduysa eskiler kalir, sonraki tusta tekrar denenir
+            keys = {}
+        self.mtime = mtime
+        self.keys = keys or self.build([DEFAULT_PAD])
+
+    def action(self, keysym):
+        return self.keys.get(keysym) or self.keys.get(keysym.lower())
+
+
 class Launcher:
     def __init__(self, root):
         self.root = root
         self.games = load_games(ROMS)
+        self.controls = Controls(SETTINGS)
         self.index = 0
         self.backgrounds = load_backgrounds(BACKGROUNDS)
         self.cache = None  # (resim no, boyut, hazir resim)
@@ -332,21 +410,23 @@ class Launcher:
         if self.process:  # oyun acikken menu tus dinlemez
             return
         key = event.keysym
+        self.controls.refresh()
+        action = self.controls.action(key)
         steps = {"Up": -1, "Down": 1}
         pages = {"Left": -1, "Right": 1}
-        if key in steps:
-            self.index = move(self.index, steps[key], len(self.games))
-        elif key in pages:  # sayfa degisince hep ilk oyun secilir
+        if action in steps:
+            self.index = move(self.index, steps[action], len(self.games))
+        elif action in pages:  # sayfa degisince hep ilk oyun secilir
             count = (len(self.games) + PER_PAGE - 1) // PER_PAGE
-            self.index = move(self.index // PER_PAGE, pages[key], count) * PER_PAGE
+            self.index = move(self.index // PER_PAGE, pages[action], count) * PER_PAGE
+        elif action == "launch":
+            self.play()
         elif event.char and event.char in "0123456789":
             # 1-9 o sayfadaki oyunu secer, 0 onuncu oyun
             row = (int(event.char) - 1) % PER_PAGE
             target = self.index // PER_PAGE * PER_PAGE + row
             if target < len(self.games):
                 self.index = target
-        elif key in ("Return", "KP_Enter"):
-            self.play()
         elif key == "F11":
             self.fullscreen = not self.fullscreen
             self.root.attributes("-fullscreen", self.fullscreen)
@@ -430,6 +510,7 @@ class Launcher:
         self.root.after(100, self.watch)
 
     def show(self):
+        self.controls.refresh()
         self.mouse_pos = self.root.winfo_pointerxy()
         self.hide_cursor()  # menuye donunce de mouse oynamadikca gizli
         self.uncover()
