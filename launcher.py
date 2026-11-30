@@ -21,6 +21,7 @@ WIPE_SECONDS = 0.7  # sayfa gecis suresi; buyutursen efekt yavaslar
 BLANK = "black"  # acilistaki bos ekran
 SETTLE_SECONDS = 0.5   # oyun yerine oturduktan sonra perdenin bekleme suresi
 CURTAIN_SECONDS = 4.0  # oyun penceresi algilanamazsa perde en gec bu surede kalkar
+CURSOR_HIDE_SECONDS = 2.0  # menude mouse bu kadar durursa imlec gizlenir
 # Ilk bulunan font kullanilir: once Windows, sonra Linux karsiligi
 FONTS = {
     "title": ("arialbd.ttf", "LiberationSans-Bold.ttf"),
@@ -202,6 +203,8 @@ class Launcher:
         self.job = None
         self.process = None
         self.curtain = None  # oyun acilirken ustte duran siyah perde
+        self.cursor_job = None  # imleci gizleyecek zamanlayici
+        self.mouse_pos = root.winfo_pointerxy()  # gercek hareket fark edilsin diye
         root.title("Super VCD 300")
         root.geometry(f"{W}x{H}")  # pencereli moda donunce bu boyut
         root.minsize(W // 2, H // 2)
@@ -212,9 +215,27 @@ class Launcher:
         self.canvas.pack(fill="both", expand=True)
         self.canvas.bind("<Configure>", lambda event: self.draw())
         root.bind("<Key>", self.on_key)
+        root.bind("<Motion>", self.on_motion)
+        root.bind("<ButtonPress>", self.on_motion)
+        self.hide_cursor()  # menu acilirken imlec gizli baslar
         root.focus_force()
         self.draw()
         root.after(400, self.open_menu)
+
+    def hide_cursor(self):
+        self.cursor_job = None
+        self.canvas.config(cursor="none")
+
+    def on_motion(self, event):
+        """Mouse oynayinca imlec gelir, CURSOR_HIDE_SECONDS durursa tekrar gizlenir."""
+        pos = (event.x_root, event.y_root)
+        if pos == self.mouse_pos and event.type != tk.EventType.ButtonPress:
+            return  # gercek hareket yok (pencere olaylari sahte Motion uretebilir)
+        self.mouse_pos = pos
+        self.canvas.config(cursor="")
+        if self.cursor_job:
+            self.root.after_cancel(self.cursor_job)
+        self.cursor_job = self.root.after(int(CURSOR_HIDE_SECONDS * 1000), self.hide_cursor)
 
     def center_window(self):
         """Pencereyi ekranin tam ortasina koyar."""
@@ -409,6 +430,8 @@ class Launcher:
         self.root.after(100, self.watch)
 
     def show(self):
+        self.mouse_pos = self.root.winfo_pointerxy()
+        self.hide_cursor()  # menuye donunce de mouse oynamadikca gizli
         self.uncover()
         self.root.deiconify()
         self.root.attributes("-fullscreen", self.fullscreen)
