@@ -2,11 +2,13 @@
 import re
 import subprocess
 import sys
+import time
 import tkinter as tk
+from functools import lru_cache
 from pathlib import Path
 from tkinter import messagebox
 
-from PIL import Image, ImageTk
+from PIL import Image, ImageDraw, ImageFont, ImageTk
 
 # exe olarak derlenince roms ve emulator exe'nin yaninda dursun
 BASE = Path(sys.executable if getattr(sys, "frozen", False) else __file__).resolve().parent
@@ -15,6 +17,13 @@ EMULATOR = BASE / "Mesen.exe"
 BACKGROUNDS = BASE / "arkaplan"  # 1.png, 2.png ... sayfa sirasiyla doner
 PER_PAGE = 10
 W, H = 640, 480
+WIPE_SECONDS = 0.7  # sayfa gecis suresi; buyutursen efekt yavaslar
+BLUE = "#4a5080"  # acilistaki bos TV ekrani
+# Ilk bulunan font kullanilir: once Windows, sonra Linux karsiligi
+FONTS = {
+    "title": ("arialbd.ttf", "LiberationSans-Bold.ttf"),
+    "list": ("timesbd.ttf", "LiberationSerif-Bold.ttf"),
+}
 
 
 def load_files(folder, suffixes):
@@ -56,6 +65,25 @@ def title(game, number):
     return name
 
 
+@lru_cache(maxsize=32)
+def load_font(kind, pixels):
+    for name in FONTS[kind]:
+        try:
+            return ImageFont.truetype(name, pixels)
+        except OSError:
+            pass
+    return ImageFont.load_default(pixels)
+
+
+def wipe(old, new, progress):
+    """Yeni sayfa ustten asagiya eskisinin ustunu kaplar. progress: 0..1"""
+    frame = old.copy()
+    edge = round(new.height * min(max(progress, 0), 1))
+    if edge:
+        frame.paste(new.crop((0, 0, new.width, edge)), (0, 0))
+    return frame
+
+
 def move(index, step, count):
     return (index + step) % count if count else 0
 
@@ -94,6 +122,13 @@ class Launcher:
         self.index = 0
         self.backgrounds = load_backgrounds(BACKGROUNDS)
         self.cache = None  # (resim no, boyut, hazir resim)
+        self.page = None  # ekrandaki sayfa
+        self.ready = False  # pencere oturana kadar mavi ekran
+        self.frame = None  # su an gosterilen resim
+        self.photo = None
+        self.old = None  # gecis sirasinda alttaki resim
+        self.started = 0.0
+        self.job = None
         self.process = None
         root.title("OYUN DİSKİ 300")
         root.geometry(f"{W}x{H}")  # pencereli moda donunce bu boyut
@@ -107,54 +142,91 @@ class Launcher:
         root.bind("<Key>", self.on_key)
         root.focus_force()
         self.draw()
+        root.after(400, self.open_menu)
 
-    # Her sey 640x480'e gore yerlestirilir, point() pencereye uyarlar
-    def point(self, x, y):
-        return self.dx + x * self.scale, self.dy + y * self.scale
+    def open_menu(self):
+        self.ready = True
+        self.draw()
 
-    def text(self, x, y, value, size, color="#111111", family="Arial"):
-        # Eksi font boyutu = piksel
-        pixels = -max(1, round(size * self.scale))
-        self.canvas.create_text(*self.point(x, y), text=value, fill=color, anchor="w",
-                                font=(family, pixels, "bold"))
-
-    def background(self, page):
-        size = (max(1, round(W * self.scale)), max(1, round(H * self.scale)))
+    # Her sey 640x480'e gore yerlestirilir, scale ile pencereye uyarlanir
+    def background(self, page, size):
         if not self.backgrounds:
-            self.canvas.create_rectangle(*self.point(0, 0), *self.point(W, H),
-                                         fill="#ffbb22", outline="")
-            return
+            return Image.new("RGB", size, "#ffbb22")
         number = page % len(self.backgrounds)  # resimler bitince basa sarar
         if not self.cache or self.cache[:2] != (number, size):
-            image = self.backgrounds[number].resize(size, Image.LANCZOS)
-            self.cache = (number, size, ImageTk.PhotoImage(image))
-        self.canvas.create_image(*self.point(0, 0), image=self.cache[2], anchor="nw")
+            self.cache = (number, size, self.backgrounds[number].resize(size, Image.LANCZOS))
+        return self.cache[2].copy()
 
-    def draw(self):
-        c = self.canvas
-        c.delete("all")
-        width, height = c.winfo_width(), c.winfo_height()
-        if width <= 1 or height <= 1:  # pencere henuz olusmadi
-            width, height = W, H
-        self.scale = min(width / W, height / H)
-        self.dx = (width - W * self.scale) / 2
-        self.dy = (height - H * self.scale) / 2
-        page = self.index // PER_PAGE
-        self.background(page)
-        self.text(56, 89, "GAME MENU", 29)
+    def render(self, page, size):
+        """Bir sayfayi arkaplani ve yazilariyla tek resim yapar."""
+        image = self.background(page, size)
+        pen = ImageDraw.Draw(image)
+        scale = size[0] / W
+
+        def text(x, y, value, pixels, color="#111111", kind="title"):
+            font = load_font(kind, max(1, round(pixels * scale)))
+            pen.text((x * scale, y * scale), value, fill=color, font=font, anchor="lm")
+
+        text(56, 89, "GAME MENU", 29)
         if not self.games:
-            self.text(85, 145, "'roms' klasörüne .nes at, F5'e bas.", 18)
+            text(85, 145, "'roms' klasörüne .nes at, F5'e bas.", 18)
         start = page * PER_PAGE
         for row, game in enumerate(self.games[start:start + PER_PAGE]):
             number = start + row + 1
             name = title(game, number)
             if len(name) > 24:
                 name = name[:23] + "…"
-            color = "#c00000" if number - 1 == self.index else "#111111"
+            y = 133 + row * 26
+            color = "#111111"
             if number - 1 == self.index:
-                self.text(65, 133 + row * 26, "▶", 15, color)
-            self.text(84, 133 + row * 26, f"{row + 1}.{name}", 22, color, "Times New Roman")
-        self.text(60, 411, f"PAGE {page + 1}", 22)
+                color = "#c00000"
+                pen.polygon([(x * scale, py * scale) for x, py in
+                             ((66, y - 6), (77, y), (66, y + 6))], fill=color)
+            text(84, y, f"{row + 1}.{name}", 22, color, "list")
+        text(60, 411, f"PAGE {page + 1}", 22)
+        return image
+
+    def draw(self):
+        width, height = self.canvas.winfo_width(), self.canvas.winfo_height()
+        if width <= 1 or height <= 1:  # pencere henuz olusmadi
+            width, height = W, H
+        scale = min(width / W, height / H)
+        size = (max(1, round(W * scale)), max(1, round(H * scale)))
+        self.center = (width // 2, height // 2)
+        if not self.ready:
+            self.old = None
+            self.show_frame(Image.new("RGB", size, BLUE))
+            return
+        page = self.index // PER_PAGE
+        self.target = self.render(page, size)
+        if page != self.page:  # acilista ve sayfa degisince gecis baslar
+            self.page = page
+            self.old = self.frame or Image.new("RGB", size, BLUE)
+            self.started = time.monotonic()
+        self.animate()
+
+    def animate(self):
+        if self.job:
+            self.root.after_cancel(self.job)
+            self.job = None
+        if self.old is None:
+            self.show_frame(self.target)
+            return
+        if self.old.size != self.target.size:  # gecis sirasinda boyut degisti
+            self.old = self.old.resize(self.target.size)
+        progress = (time.monotonic() - self.started) / WIPE_SECONDS
+        if progress >= 1:
+            self.old = None
+            self.show_frame(self.target)
+            return
+        self.show_frame(wipe(self.old, self.target, progress))
+        self.job = self.root.after(15, self.animate)
+
+    def show_frame(self, image):
+        self.frame = image
+        self.photo = ImageTk.PhotoImage(image)  # referans tutulmazsa resim kaybolur
+        self.canvas.delete("all")
+        self.canvas.create_image(*self.center, image=self.photo, anchor="center")
 
     def on_key(self, event):
         if self.process:  # oyun acikken menu tus dinlemez
