@@ -19,6 +19,8 @@ PER_PAGE = 10
 W, H = 640, 480
 WIPE_SECONDS = 0.7  # sayfa gecis suresi; buyutursen efekt yavaslar
 BLANK = "black"  # acilistaki bos ekran
+SETTLE_SECONDS = 0.5   # oyun tam ekran olduktan sonra perdenin bekleme suresi
+CURTAIN_SECONDS = 4.0  # tam ekran algilanamazsa perde en gec bu surede kalkar
 # Ilk bulunan font kullanilir: once Windows, sonra Linux karsiligi
 FONTS = {
     "title": ("arialbd.ttf", "LiberationSans-Bold.ttf"),
@@ -115,6 +117,31 @@ def close_windows(pid):
     user32.EnumWindows(callback_type(visit), 0)
 
 
+def game_is_fullscreen(pid):
+    """Emulatorun ana ekrani kaplayan bir penceresi var mi? (sadece Windows)"""
+    if sys.platform != "win32":
+        return False
+    import ctypes
+    from ctypes import wintypes
+    user32 = ctypes.windll.user32
+    callback_type = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    width, height = user32.GetSystemMetrics(0), user32.GetSystemMetrics(1)
+    found = []
+
+    def visit(window, _):
+        owner = wintypes.DWORD()
+        user32.GetWindowThreadProcessId(window, ctypes.byref(owner))
+        if owner.value == pid and user32.IsWindowVisible(window):
+            r = wintypes.RECT()
+            user32.GetWindowRect(window, ctypes.byref(r))
+            if r.left <= 0 and r.top <= 0 and r.right >= width and r.bottom >= height:
+                found.append(window)
+        return True
+
+    user32.EnumWindows(callback_type(visit), 0)
+    return bool(found)
+
+
 class Launcher:
     def __init__(self, root):
         self.root = root
@@ -130,6 +157,7 @@ class Launcher:
         self.started = 0.0
         self.job = None
         self.process = None
+        self.curtain = None  # oyun acilirken ustte duran siyah perde
         root.title("Super VCD 300")
         root.geometry(f"{W}x{H}")  # pencereli moda donunce bu boyut
         root.minsize(W // 2, H // 2)
@@ -273,19 +301,47 @@ class Launcher:
         if not EMULATOR.is_file():
             messagebox.showerror("Hata", f"Mesen.exe bulunamadı:\n{EMULATOR}")
             return
+        self.cover()
         try:
             self.process = subprocess.Popen(
                 [str(EMULATOR), "/fullscreen", str(self.games[self.index])], cwd=str(BASE))
         except OSError as error:
+            self.uncover()
             messagebox.showerror("Hata", f"Oyun açılamadı:\n{error}")
             return
         self.escape_was_down = escape_down()
         self.root.withdraw()  # launcher gizlensin
         self.root.after(100, self.watch)
 
+    def cover(self):
+        """Emulator pencereden tam ekrana gecerken gorunmesin diye siyah perde."""
+        curtain = tk.Toplevel(self.root, bg="black", cursor="none")
+        curtain.overrideredirect(True)
+        curtain.geometry(f"{curtain.winfo_screenwidth()}x{curtain.winfo_screenheight()}+0+0")
+        curtain.attributes("-topmost", True)
+        curtain.update()  # emulator baslamadan once ekrana cizilsin
+        self.curtain = curtain
+        self.covered_at = time.monotonic()
+        self.fullscreen_at = None
+
+    def uncover(self):
+        if self.curtain:
+            self.curtain.destroy()
+            self.curtain = None
+
+    def check_curtain(self):
+        now = time.monotonic()
+        if self.fullscreen_at is None and game_is_fullscreen(self.process.pid):
+            self.fullscreen_at = now
+        settled = self.fullscreen_at is not None and now - self.fullscreen_at >= SETTLE_SECONDS
+        if settled or now - self.covered_at >= CURTAIN_SECONDS:
+            self.uncover()
+
     def watch(self):
         pressed = escape_down()
         if self.process.poll() is None:
+            if self.curtain:
+                self.check_curtain()
             if pressed and not self.escape_was_down:
                 close_windows(self.process.pid)
         elif not pressed:  # Esc birakilmadan donersek menu de kapanir
@@ -296,6 +352,7 @@ class Launcher:
         self.root.after(100, self.watch)
 
     def show(self):
+        self.uncover()
         self.root.deiconify()
         self.root.attributes("-fullscreen", self.fullscreen)
         self.root.lift()
