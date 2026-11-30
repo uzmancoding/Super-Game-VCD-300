@@ -1,22 +1,26 @@
 """Retro oyun menüsü: 'roms' klasöründeki .nes dosyalarını listeler, emülatörde açar."""
+import re
 import subprocess
 import sys
 import tkinter as tk
 from pathlib import Path
 from tkinter import messagebox
 
+from PIL import Image, ImageTk
+
 # exe olarak derlenince roms ve emulator exe'nin yaninda dursun
 BASE = Path(sys.executable if getattr(sys, "frozen", False) else __file__).resolve().parent
 ROMS = BASE / "roms"
 EMULATOR = BASE / "Mesen.exe"
+BACKGROUNDS = BASE / "arkaplan"  # 1.png, 2.png ... sayfa sirasiyla doner
 PER_PAGE = 10
 W, H = 640, 480
 
 
-def load_games(folder):
+def load_files(folder, suffixes):
     if not folder.is_dir():
         return []
-    files = [p for p in folder.iterdir() if p.is_file() and p.suffix.lower() == ".nes"]
+    files = [p for p in folder.iterdir() if p.is_file() and p.suffix.lower() in suffixes]
     # Basinda numara olanlar dogru siralansin: 2, 10'dan once gelir
     def key(p):
         digits = ""
@@ -26,6 +30,30 @@ def load_games(folder):
             digits += ch
         return (0, int(digits), p.stem.lower()) if digits else (1, 0, p.stem.lower())
     return sorted(files, key=key)
+
+
+def load_games(folder):
+    return load_files(folder, (".nes",))
+
+
+def load_backgrounds(folder):
+    images = []
+    for path in load_files(folder, (".png", ".jpg", ".jpeg")):
+        try:
+            images.append(Image.open(path).convert("RGB"))
+        except OSError:
+            pass  # bozuk resim atlanir
+    return images
+
+
+def title(game, number):
+    """Dosya adindan menude gorunecek ismi cikarir."""
+    name = re.sub(r"\s*(\([^)]*\)|\[[^\]]*\])", "", game.stem).strip() or game.stem
+    # Bastaki sira numarasini at; "1942" gibi oyun adlarina dokunma
+    match = re.match(r"(\d+)(?:\s*[.)_-]\s*|\s+)(.+)", name)
+    if match and int(match.group(1)) == number:
+        name = match.group(2)
+    return name
 
 
 def move(index, step, count):
@@ -65,6 +93,8 @@ class Launcher:
         self.games = load_games(ROMS)
         self.index = 0
         self.typed = ""
+        self.backgrounds = load_backgrounds(BACKGROUNDS)
+        self.cache = None  # (resim no, boyut, hazir resim)
         self.process = None
         root.title("OYUN DİSKİ 300")
         root.geometry(f"{W}x{H}")  # pencereli moda donunce bu boyut
@@ -72,26 +102,34 @@ class Launcher:
         self.fullscreen = True
         root.attributes("-fullscreen", True)
         self.scale, self.dx, self.dy = 1.0, 0, 0
-        self.canvas = tk.Canvas(root, width=W, height=H, bg="#10104a", highlightthickness=0)
+        self.canvas = tk.Canvas(root, width=W, height=H, bg="black", highlightthickness=0)
         self.canvas.pack(fill="both", expand=True)
         self.canvas.bind("<Configure>", lambda event: self.draw())
         root.bind("<Key>", self.on_key)
         root.focus_force()
         self.draw()
 
-    # Her sey 640x480'e gore cizilir, point() ve box() pencereye uyarlar
+    # Her sey 640x480'e gore yerlestirilir, point() pencereye uyarlar
     def point(self, x, y):
         return self.dx + x * self.scale, self.dy + y * self.scale
 
-    def box(self, x1, y1, x2, y2, border=0, **options):
-        self.canvas.create_rectangle(*self.point(x1, y1), *self.point(x2, y2),
-                                     width=max(1, border * self.scale), **options)
-
-    def text(self, x, y, value, size=16, color="white", anchor="center"):
+    def text(self, x, y, value, size, color="#111111", family="Arial"):
         # Eksi font boyutu = piksel
-        pixels = -max(1, int(size * 4 / 3 * self.scale))
-        self.canvas.create_text(*self.point(x, y), text=value, fill=color, anchor=anchor,
-                                justify="center", font=("Courier", pixels, "bold"))
+        pixels = -max(1, round(size * self.scale))
+        self.canvas.create_text(*self.point(x, y), text=value, fill=color, anchor="w",
+                                font=(family, pixels, "bold"))
+
+    def background(self, page):
+        size = (max(1, round(W * self.scale)), max(1, round(H * self.scale)))
+        if not self.backgrounds:
+            self.canvas.create_rectangle(*self.point(0, 0), *self.point(W, H),
+                                         fill="#ffbb22", outline="")
+            return
+        number = page % len(self.backgrounds)  # resimler bitince basa sarar
+        if not self.cache or self.cache[:2] != (number, size):
+            image = self.backgrounds[number].resize(size, Image.LANCZOS)
+            self.cache = (number, size, ImageTk.PhotoImage(image))
+        self.canvas.create_image(*self.point(0, 0), image=self.cache[2], anchor="nw")
 
     def draw(self):
         c = self.canvas
@@ -102,29 +140,23 @@ class Launcher:
         self.scale = min(width / W, height / H)
         self.dx = (width - W * self.scale) / 2
         self.dy = (height - H * self.scale) / 2
-        star = max(2, 2 * self.scale)
-        for i in range(70):  # yildizli arka plan tum pencereyi kaplar
-            x = (i * 137) % W / W * width
-            y = (i * 89) % H / H * height
-            c.create_rectangle(x, y, x + star, y + star, fill="#8888cc", outline="")
-        self.box(20, 15, W - 20, 75, 4, fill="#c8102e", outline="#ffd700")
-        self.text(W // 2, 45, "★ OYUN DİSKİ 300 ★", 26, "#ffd700")
-        self.box(60, 90, W - 60, 405, 3, fill="#000020", outline="#00e5ff")
+        page = self.index // PER_PAGE
+        self.background(page)
+        self.text(56, 89, "GAME MENU", 29)
         if not self.games:
-            self.text(W // 2, 245, "'roms' klasörüne .nes dosyalarını at,\nsonra F5'e bas.", 16)
-        start = self.index // PER_PAGE * PER_PAGE
+            self.text(85, 145, "'roms' klasörüne .nes at, F5'e bas.", 18)
+        start = page * PER_PAGE
         for row, game in enumerate(self.games[start:start + PER_PAGE]):
-            number = start + row
-            y = 112 + row * 30
-            selected = number == self.index
-            if selected:
-                self.box(70, y - 14, W - 70, y + 14, fill="#ffd700", outline="")
-            self.text(85, y, f"{number + 1:3d}. {game.stem[:34]}", 15,
-                      "#000000" if selected else "white", "w")
-        pages = max(1, (len(self.games) + PER_PAGE - 1) // PER_PAGE)
-        self.text(W // 2, 425, f"SAYFA {self.index // PER_PAGE + 1}/{pages}   {self.typed}",
-                  14, "#00e5ff")
-        self.text(W // 2, 455, "Oklar: Gez  Enter: Oyna  F5: Yenile  F11: Ekran  Esc: Çık", 11)
+            number = start + row + 1
+            name = title(game, number)
+            if len(name) > 24:
+                name = name[:23] + "…"
+            color = "#c00000" if number - 1 == self.index else "#111111"
+            if number - 1 == self.index:
+                self.text(65, 133 + row * 26, "▶", 15, color)
+            self.text(84, 133 + row * 26, f"{number}.{name}", 22, color, "Times New Roman")
+        typed = f"   [{self.typed}]" if self.typed else ""
+        self.text(60, 411, f"PAGE {page + 1}{typed}", 22)
 
     def on_key(self, event):
         if self.process:  # oyun acikken menu tus dinlemez
