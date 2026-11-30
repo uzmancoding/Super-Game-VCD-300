@@ -16,6 +16,12 @@ BASE = Path(sys.executable if getattr(sys, "frozen", False) else __file__).resol
 ROMS = BASE / "roms"
 EMULATOR = BASE / "Mesen.exe"
 BACKGROUNDS = BASE / "arkaplan"  # 1.png, 2.png ... sayfa sirasiyla doner
+PAGES_FILE = BASE / "pages.txt"  # sayfa sayfa oyun listesi; listede olmayan romlar en sondaki sayfalara eklenir
+# Listede ayni oyunun farkli yazilmis halleri: rom hangisiyle adlandirilmissa ikisi de onu acar
+NAME_ALIASES = (
+    ("Dhexdes", "Dhexbian"), ("Gleimos", "Geimos"), ("Gygroone", "Gyrgroone"),
+    ("Star Solider", "Star Soldier"), ("Toco", "Toko"), ("Maijang2", "Mahjong"),
+)
 PER_PAGE = 10
 W, H = 640, 480
 WIPE_SECONDS = 0.7  # sayfa gecis suresi; buyutursen efekt yavaslar
@@ -52,8 +58,66 @@ def load_files(folder, suffixes):
     return sorted(files, key=key)
 
 
-def load_games(folder):
-    return load_files(folder, (".nes",))
+def norm(name):
+    """Eslesme icin ad: parantezli etiketler gider, buyuk/kucuk harf ve isaretler onemsiz."""
+    name = re.sub(r"\s*(\([^)]*\)|\[[^\]]*\])", "", name)
+    return re.sub(r"[^0-9a-z]", "", name.lower())
+
+
+def read_pages(path):
+    """pages.txt -> her sayfa icin PER_PAGE uzunlugunda ad listesi (olmayan yer None)."""
+    try:
+        text = path.read_text(encoding="utf-8-sig")
+    except OSError:
+        return []
+    pages, current = {}, None
+    for line in text.splitlines():
+        match = re.match(r"\s*PAGE\s+(\d+)\s*$", line, re.I)
+        if match:
+            current = int(match.group(1))
+            pages.setdefault(current, [None] * PER_PAGE)
+            continue
+        match = re.match(r"\s*(\d+)\s*[.)]\s*(.+?)\s*$", line)
+        if match and current and 1 <= int(match.group(1)) <= PER_PAGE:
+            pages[current][int(match.group(1)) - 1] = match.group(2)
+    return [pages.get(n, [None] * PER_PAGE) for n in range(1, max(pages, default=0) + 1)]
+
+
+def load_games(folder, pages_file=PAGES_FILE):
+    """Menu sirasi: pages.txt'deki sayfalar aynen gelir, listede olmayan romlar bunlardan sonra eklenir.
+
+    Roms klasorunde bulunamayan oyunun yeri None kalir, boylece sonraki sayfalar kaymaz.
+    pages.txt yoksa eski gibi butun romlar siralanip dizilir.
+    """
+    roms = load_files(folder, (".nes",))
+    layout = read_pages(pages_file)
+    if not layout:
+        return roms
+    by_key = {}
+    for rom in roms:
+        by_key.setdefault(norm(rom.stem), rom)
+    groups = {}
+    for group in NAME_ALIASES:
+        keys = {norm(name) for name in group}
+        for key in keys:
+            groups[key] = keys
+
+    def find(name):
+        key = norm(name)
+        for candidate in (key, *sorted(groups.get(key, ()))):
+            if candidate in by_key:
+                return by_key[candidate]
+        return None
+
+    games, used = [], set()
+    for page in layout:
+        for name in page:
+            rom = find(name) if name else None
+            games.append(rom)
+            if rom is not None:
+                used.add(rom)
+    games.extend(rom for rom in roms if rom not in used)  # yeni oyunlar listenin bittigi yerden baslar
+    return games
 
 
 def load_backgrounds(folder):
@@ -95,8 +159,31 @@ def wipe(old, new, progress):
     return frame
 
 
-def move(index, step, count):
-    return (index + step) % count if count else 0
+def step_game(games, index, step):
+    """Bos yerleri atlayarak yukari/asagi gider; bastan sona sarar."""
+    for _ in range(len(games)):
+        index = (index + step) % len(games)
+        if games[index] is not None:
+            break
+    return index
+
+
+def first_game(games, start=0):
+    """start'tan itibaren ilk dolu yer; yoksa 0."""
+    return next((i for i in range(start, len(games)) if games[i] is not None), 0)
+
+
+def jump_page(games, index, step):
+    """Sayfa degistirir, o sayfadaki ilk oyunu secer; tamamen bos sayfalari atlar."""
+    count = (len(games) + PER_PAGE - 1) // PER_PAGE
+    page = index // PER_PAGE
+    for _ in range(count):
+        page = (page + step) % count
+        start = page * PER_PAGE
+        for i in range(start, min(start + PER_PAGE, len(games))):
+            if games[i] is not None:
+                return i
+    return index
 
 
 def escape_down():
@@ -269,7 +356,7 @@ class Launcher:
         self.root = root
         self.games = load_games(ROMS)
         self.controls = Controls(SETTINGS)
-        self.index = 0
+        self.index = first_game(self.games)
         self.backgrounds = load_backgrounds(BACKGROUNDS)
         self.cache = None  # (resim no, boyut, hazir resim)
         self.page = None  # ekrandaki sayfa
@@ -346,10 +433,12 @@ class Launcher:
             pen.text((x * scale, y * scale), value, fill=color, font=font, anchor="lm")
 
         text(56, 89, "GAME MENU", 29)
-        if not self.games:
+        if not any(game is not None for game in self.games):
             text(85, 145, "'roms' klasörüne .nes at, F5'e bas.", 18)
         start = page * PER_PAGE
         for row, game in enumerate(self.games[start:start + PER_PAGE]):
+            if game is None:  # listede var ama roms'ta olmayan oyunun yeri bos kalir
+                continue
             number = start + row + 1
             name = title(game, number)
             if len(name) > 24:
@@ -415,17 +504,16 @@ class Launcher:
         steps = {"Up": -1, "Down": 1}
         pages = {"Left": -1, "Right": 1}
         if action in steps:
-            self.index = move(self.index, steps[action], len(self.games))
+            self.index = step_game(self.games, self.index, steps[action])
         elif action in pages:  # sayfa degisince hep ilk oyun secilir
-            count = (len(self.games) + PER_PAGE - 1) // PER_PAGE
-            self.index = move(self.index // PER_PAGE, pages[action], count) * PER_PAGE
+            self.index = jump_page(self.games, self.index, pages[action])
         elif action == "launch":
             self.play()
         elif event.char and event.char in "0123456789":
             # 1-9 o sayfadaki oyunu secer, 0 onuncu oyun
             row = (int(event.char) - 1) % PER_PAGE
             target = self.index // PER_PAGE * PER_PAGE + row
-            if target < len(self.games):
+            if target < len(self.games) and self.games[target] is not None:
                 self.index = target
         elif key == "F11":
             self.fullscreen = not self.fullscreen
@@ -434,14 +522,14 @@ class Launcher:
                 self.center_window()
         elif key == "F5":
             self.games = load_games(ROMS)
-            self.index = 0
+            self.index = first_game(self.games)
         elif key == "Escape":
             self.root.destroy()
             return
         self.draw()
 
     def play(self):
-        if not self.games or self.process:
+        if not self.games or self.games[self.index] is None or self.process:
             return
         if not EMULATOR.is_file():
             messagebox.showerror("Hata", f"Mesen.exe bulunamadı:\n{EMULATOR}")
@@ -521,7 +609,27 @@ class Launcher:
         self.draw()
 
 
+def report():
+    """python launcher.py --check : listeyle roms klasorunu karsilastirir."""
+    roms = load_files(ROMS, (".nes",))
+    layout = read_pages(PAGES_FILE)
+    games = load_games(ROMS)
+    print(f"roms klasorunde {len(roms)} rom, {PAGES_FILE.name}'de {len(layout)} sayfa var.")
+    fixed = len(layout) * PER_PAGE
+    missing = [(i // PER_PAGE + 1, i % PER_PAGE + 1, layout[i // PER_PAGE][i % PER_PAGE])
+               for i in range(fixed) if games[i] is None and layout[i // PER_PAGE][i % PER_PAGE]]
+    print(f"\nListede olup roms'ta bulunamayan ({len(missing)}):")
+    for page, row, name in missing:
+        print(f"  sayfa {page}, sira {row}: {name}")
+    print(f"\nListede olmayan, {len(layout) + 1}. sayfadan baslayan yeni oyunlar ({len(games) - fixed}):")
+    for i, rom in enumerate(games[fixed:]):
+        print(f"  sayfa {len(layout) + 1 + i // PER_PAGE}, sira {i % PER_PAGE + 1}: {rom.name}")
+
+
 if __name__ == "__main__":
+    if "--check" in sys.argv:
+        report()
+        sys.exit()
     ROMS.mkdir(exist_ok=True)
     if sys.platform == "win32":  # yuksek DPI ekranda bulanik gorunmesin
         import ctypes
