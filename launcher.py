@@ -384,6 +384,27 @@ class Controls:
         return self.keys.get(keysym) or self.keys.get(keysym.lower())
 
 
+def focus_game(pid):
+    """Klavye ve pad girisi oyunda kalsin diye emulator penceresini one alir."""
+    if sys.platform != "win32":
+        return
+    import ctypes
+    from ctypes import wintypes
+    user32 = ctypes.windll.user32
+    callback_type = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+    def visit(window, _):
+        owner = wintypes.DWORD()
+        user32.GetWindowThreadProcessId(window, ctypes.byref(owner))
+        if (owner.value == pid and user32.IsWindowVisible(window)
+                and not user32.GetWindow(window, 4)):
+            user32.SetForegroundWindow(window)
+            return False
+        return True
+
+    user32.EnumWindows(callback_type(visit), 0)
+
+
 class Launcher:
     def __init__(self, root):
         self.root = root
@@ -398,6 +419,8 @@ class Launcher:
         self.photo = None
         self.old = None  # gecis sirasinda alttaki resim
         self.started = 0.0
+        self.source = None  # gecis sirasinda ustten inen yeni sayfa (Tk resmi)
+        self.edge = 0  # yeni sayfanin indigi satir
         self.job = None
         self.process = None
         self.curtain = None  # oyun acilirken ustte duran siyah perde
@@ -502,24 +525,29 @@ class Launcher:
             scale = min(width / W, height / H)
             size = (max(1, round(W * scale)), max(1, round(H * scale)))
         self.center = (width // 2, height // 2)
-        if not self.ready:
-            self.old = None
+        if not self.ready or self.process:  # acilista ve oyun acikken bos ekran
+            self.old = self.source = None
             self.show_frame(Image.new("RGB", size, BLANK))
             return
         page = self.index // PER_PAGE
+        new_page = page != self.page
+        if new_page and self.source:  # gecis bitmeden yenisi: ekrandaki yarim hal alta alinir
+            self.frame = wipe(self.old, self.target, self.edge / self.target.height)
         # sayfa hep 4:3 cizilir, esnek modda istenen boyuta stretch edilir
         wide_side = max(size[0], round(size[1] * W / H))
         drawn = (wide_side, max(1, round(wide_side * H / W)))
         self.target = self.render(page, drawn)
         if drawn != size:
             self.target = self.target.resize(size, Image.BICUBIC)
-        if page != self.page:  # acilista ve sayfa degisince gecis baslar
+        if new_page:  # acilista ve sayfa degisince gecis baslar
             self.page = page
             self.old = self.frame or Image.new("RGB", size, BLANK)
-            self.started = time.monotonic()
+            self.started = None  # resimler hazir olunca saat baslar
+        self.source = None
         self.animate()
 
     def animate(self):
+        """Gecisi oynatir. Her karede sadece yeni inen serit kopyalanir, tam ekranda da akicidir."""
         if self.job:
             self.root.after_cancel(self.job)
             self.job = None
@@ -528,13 +556,26 @@ class Launcher:
             return
         if self.old.size != self.target.size:  # gecis sirasinda boyut degisti
             self.old = self.old.resize(self.target.size)
-        progress = (time.monotonic() - self.started) / WIPE_SECONDS
+        width, height = self.target.size
+        progress = 0.0
+        if self.started is not None:
+            progress = (time.monotonic() - self.started) / WIPE_SECONDS
         if progress >= 1:
-            self.old = None
+            self.old = self.source = None
             self.show_frame(self.target)
             return
-        self.show_frame(wipe(self.old, self.target, progress))
-        self.job = self.root.after(15, self.animate)
+        edge = round(height * max(progress, 0))
+        if self.source is None:  # hazirlik: alttaki ve ustteki resim bir kere olusturulur
+            self.show_frame(wipe(self.old, self.target, progress))
+            self.source = ImageTk.PhotoImage(self.target)
+            self.edge = edge
+            if self.started is None:
+                self.started = time.monotonic()
+        elif edge > self.edge:
+            self.root.tk.call(str(self.photo), "copy", str(self.source),
+                              "-from", 0, self.edge, width, edge, "-to", 0, self.edge)
+            self.edge = edge
+        self.job = self.root.after(8, self.animate)
 
     def show_frame(self, image):
         self.frame = image
@@ -597,8 +638,12 @@ class Launcher:
             messagebox.showerror("Hata", f"Oyun açılamadı:\n{error}")
             return
         self.escape_was_down = escape_down()
-        self.root.withdraw()  # launcher gizlensin
-        self.root.after(100, self.watch)
+        # Launcher gizlenmez, oyunun arkasinda siyah bekler: cikista masaustu gorunmez
+        if self.job:
+            self.root.after_cancel(self.job)
+            self.job = None
+        self.draw()
+        self.root.after(30, self.watch)
 
     def cover(self):
         """Emulator pencereden tam ekrana gecerken gorunmesin diye siyah perde."""
@@ -611,6 +656,7 @@ class Launcher:
             width, height = curtain.winfo_screenwidth(), curtain.winfo_screenheight()
         curtain.geometry(f"{width}x{height}+{x}+{y}")
         curtain.attributes("-topmost", True)
+        self.root.update_idletasks()
         curtain.update()  # emulator baslamadan once ekrana cizilsin
         self.curtain = curtain
         self.covered_at = time.monotonic()
@@ -632,7 +678,10 @@ class Launcher:
             self.ready_at = now
         settled = self.ready_at is not None and now - self.ready_at >= SETTLE_SECONDS
         if settled or now - self.covered_at >= CURTAIN_SECONDS:
+            focus_game(self.process.pid)
             self.uncover()
+        else:
+            self.curtain.lift()  # Mesen ustune cikmasin
 
     def watch(self):
         pressed = escape_down()
@@ -646,15 +695,14 @@ class Launcher:
             self.show()
             return
         self.escape_was_down = pressed
-        self.root.after(100, self.watch)
+        self.root.after(30 if self.curtain else 100, self.watch)
 
     def show(self):
         self.controls.refresh()
         self.mouse_pos = self.root.winfo_pointerxy()
         self.hide_cursor()  # menuye donunce de mouse oynamadikca gizli
         self.uncover()
-        self.root.deiconify()
-        self.root.attributes("-fullscreen", self.fullscreen)
+        self.root.deiconify()  # oyun sirasinda simge durumuna alindiysa geri getirir
         self.root.lift()
         self.root.focus_force()
         self.draw()
