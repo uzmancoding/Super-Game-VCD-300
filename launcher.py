@@ -28,7 +28,7 @@ CONFIG_TEMPLATE = """; Super VCD 300 ayarlari
 List = default
 
 ; 4:3  = orijinal goruntu
-; 16:9 = esnek mod: menu ve oyunlar ekrani / pencereyi tamamen doldurur
+; 16:9 = menu ekrani/pencereyi doldurur; oyunlar tam ekranda 16:9, pencerede 4:3
 AspectRatio = 4:3
 """
 # Listede ayni oyunun farkli yazilmis halleri: rom hangisiyle adlandirilmissa ikisi de onu acar
@@ -42,7 +42,6 @@ WIPE_SECONDS = 0.7  # sayfa gecis suresi; buyutursen efekt yavaslar
 BLANK = "black"  # acilistaki bos ekran
 SETTLE_SECONDS = 0.5   # oyun yerine oturduktan sonra perdenin bekleme suresi
 CURTAIN_SECONDS = 4.0  # oyun penceresi algilanamazsa perde en gec bu surede kalkar
-MENU_BAR = 24  # pencereli modda Mesen menu cubugunun yuksekligi (%100 olcekte piksel)
 CURSOR_HIDE_SECONDS = 2.0  # menude mouse bu kadar durursa imlec gizlenir
 # Menu tuslari Mesen'in ayar dosyasindan (NES, 1. oyuncu) okunur; Mesen'de degisince burada da degisir
 SETTINGS = EMULATOR.with_name("settings.json")
@@ -152,23 +151,6 @@ def load_settings(path):
         return parser.get("ayarlar", key, fallback="").strip().lower()
 
     return {"custom": value("list") == "custom", "wide": value("aspectratio") == "16:9"}
-
-
-def set_mesen_stretch(path, ratio):
-    """Mesen'in ayar dosyasina ozel goruntu orani yazar. Yazamazsa False."""
-    try:
-        data = json.loads(path.read_text(encoding="utf-8-sig"))
-        video = data["Video"]
-        if not isinstance(video["AspectRatio"], str) or "CustomAspectRatio" not in video:
-            return False  # taninmayan bicim: dosyaya dokunma
-        video["AspectRatio"] = "Custom"
-        video["CustomAspectRatio"] = round(min(max(ratio, 0.1), 5.0), 4)
-        temp = path.with_name(path.name + ".tmp")
-        temp.write_text(json.dumps(data, indent=2), encoding="utf-8")
-        temp.replace(path)  # yarim yazilmis dosya kalmasin
-    except (OSError, ValueError, KeyError, TypeError):
-        return False
-    return True
 
 
 def load_backgrounds(folder):
@@ -602,9 +584,10 @@ class Launcher:
         # launcher pencereliyse oyun da ayni yer ve boyutta acilir
         self.game_rect = None if self.fullscreen else window_rect(self.root)
         options = ["/fullscreen"] if self.fullscreen else []
-        if not (self.wide and set_mesen_stretch(SETTINGS, self.game_ratio())):
-            # Mesen bu ayari kaydettigi icin 4:3'te de acikca yollaniyor
-            options.append(f"--video.aspectRatio={'Widescreen' if self.wide else 'Standard'}")
+        # 16:9 modunda oyun sadece tam ekranda genis, pencereli modda hep 4:3
+        # Mesen bu ayari kaydettigi icin her seferinde acikca yollaniyor
+        aspect = "Widescreen" if self.wide and self.fullscreen else "Standard"
+        options.append(f"--video.aspectRatio={aspect}")
         self.cover()
         try:
             self.process = subprocess.Popen(
@@ -616,13 +599,6 @@ class Launcher:
         self.escape_was_down = escape_down()
         self.root.withdraw()  # launcher gizlensin
         self.root.after(100, self.watch)
-
-    def game_ratio(self):
-        """Oyunun dolduracagi alanin en/boy orani."""
-        if self.fullscreen:
-            return self.root.winfo_screenwidth() / self.root.winfo_screenheight()
-        menu = MENU_BAR * self.root.winfo_fpixels("1i") / 96
-        return self.canvas.winfo_width() / max(1, self.canvas.winfo_height() - menu)
 
     def cover(self):
         """Emulator pencereden tam ekrana gecerken gorunmesin diye siyah perde."""
