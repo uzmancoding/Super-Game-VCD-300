@@ -18,7 +18,7 @@ BACKGROUNDS = BASE / "arkaplan"  # 1.png, 2.png ... sayfa sirasiyla doner
 PER_PAGE = 10
 W, H = 640, 480
 WIPE_SECONDS = 0.7  # sayfa gecis suresi; buyutursen efekt yavaslar
-BLUE = "#4a5080"  # acilistaki bos TV ekrani
+BLANK = "black"  # acilistaki bos ekran
 # Ilk bulunan font kullanilir: once Windows, sonra Linux karsiligi
 FONTS = {
     "title": ("arialbd.ttf", "LiberationSans-Bold.ttf"),
@@ -123,14 +123,14 @@ class Launcher:
         self.backgrounds = load_backgrounds(BACKGROUNDS)
         self.cache = None  # (resim no, boyut, hazir resim)
         self.page = None  # ekrandaki sayfa
-        self.ready = False  # pencere oturana kadar mavi ekran
+        self.ready = False  # pencere oturana kadar siyah ekran
         self.frame = None  # su an gosterilen resim
         self.photo = None
         self.old = None  # gecis sirasinda alttaki resim
         self.started = 0.0
         self.job = None
         self.process = None
-        root.title("OYUN DİSKİ 300")
+        root.title("Super VCD 300")
         root.geometry(f"{W}x{H}")  # pencereli moda donunce bu boyut
         root.minsize(W // 2, H // 2)
         self.fullscreen = True
@@ -143,6 +143,13 @@ class Launcher:
         root.focus_force()
         self.draw()
         root.after(400, self.open_menu)
+
+    def center_window(self):
+        """Pencereyi ekranin tam ortasina koyar."""
+        self.root.update_idletasks()
+        x = max(0, (self.root.winfo_screenwidth() - W) // 2)
+        y = max(0, (self.root.winfo_screenheight() - H) // 2)
+        self.root.geometry(f"{W}x{H}+{x}+{y}")
 
     def open_menu(self):
         self.ready = True
@@ -195,13 +202,13 @@ class Launcher:
         self.center = (width // 2, height // 2)
         if not self.ready:
             self.old = None
-            self.show_frame(Image.new("RGB", size, BLUE))
+            self.show_frame(Image.new("RGB", size, BLANK))
             return
         page = self.index // PER_PAGE
         self.target = self.render(page, size)
         if page != self.page:  # acilista ve sayfa degisince gecis baslar
             self.page = page
-            self.old = self.frame or Image.new("RGB", size, BLUE)
+            self.old = self.frame or Image.new("RGB", size, BLANK)
             self.started = time.monotonic()
         self.animate()
 
@@ -232,9 +239,13 @@ class Launcher:
         if self.process:  # oyun acikken menu tus dinlemez
             return
         key = event.keysym
-        steps = {"Up": -1, "Down": 1, "Left": -PER_PAGE, "Right": PER_PAGE}
+        steps = {"Up": -1, "Down": 1}
+        pages = {"Left": -1, "Right": 1}
         if key in steps:
             self.index = move(self.index, steps[key], len(self.games))
+        elif key in pages:  # sayfa degisince hep ilk oyun secilir
+            count = (len(self.games) + PER_PAGE - 1) // PER_PAGE
+            self.index = move(self.index // PER_PAGE, pages[key], count) * PER_PAGE
         elif event.char and event.char in "0123456789":
             # 1-9 o sayfadaki oyunu secer, 0 onuncu oyun
             row = (int(event.char) - 1) % PER_PAGE
@@ -246,6 +257,8 @@ class Launcher:
         elif key == "F11":
             self.fullscreen = not self.fullscreen
             self.root.attributes("-fullscreen", self.fullscreen)
+            if not self.fullscreen:
+                self.center_window()
         elif key == "F5":
             self.games = load_games(ROMS)
             self.index = 0
