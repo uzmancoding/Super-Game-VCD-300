@@ -28,7 +28,7 @@ CONFIG_TEMPLATE = """; Super VCD 300 ayarlari
 List = default
 
 ; 4:3  = orijinal goruntu
-; 16:9 = menu ve oyunlar genis ekrana yayilir
+; 16:9 = esnek mod: menu ve oyunlar ekrani / pencereyi tamamen doldurur
 AspectRatio = 4:3
 """
 # Listede ayni oyunun farkli yazilmis halleri: rom hangisiyle adlandirilmissa ikisi de onu acar
@@ -42,6 +42,7 @@ WIPE_SECONDS = 0.7  # sayfa gecis suresi; buyutursen efekt yavaslar
 BLANK = "black"  # acilistaki bos ekran
 SETTLE_SECONDS = 0.5   # oyun yerine oturduktan sonra perdenin bekleme suresi
 CURTAIN_SECONDS = 4.0  # oyun penceresi algilanamazsa perde en gec bu surede kalkar
+MENU_BAR = 24  # pencereli modda Mesen menu cubugunun yuksekligi (%100 olcekte piksel)
 CURSOR_HIDE_SECONDS = 2.0  # menude mouse bu kadar durursa imlec gizlenir
 # Menu tuslari Mesen'in ayar dosyasindan (NES, 1. oyuncu) okunur; Mesen'de degisince burada da degisir
 SETTINGS = EMULATOR.with_name("settings.json")
@@ -151,6 +152,23 @@ def load_settings(path):
         return parser.get("ayarlar", key, fallback="").strip().lower()
 
     return {"custom": value("list") == "custom", "wide": value("aspectratio") == "16:9"}
+
+
+def set_mesen_stretch(path, ratio):
+    """Mesen'in ayar dosyasina ozel goruntu orani yazar. Yazamazsa False."""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+        video = data["Video"]
+        if not isinstance(video["AspectRatio"], str) or "CustomAspectRatio" not in video:
+            return False  # taninmayan bicim: dosyaya dokunma
+        video["AspectRatio"] = "Custom"
+        video["CustomAspectRatio"] = round(min(max(ratio, 0.1), 5.0), 4)
+        temp = path.with_name(path.name + ".tmp")
+        temp.write_text(json.dumps(data, indent=2), encoding="utf-8")
+        temp.replace(path)  # yarim yazilmis dosya kalmasin
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
+    return True
 
 
 def load_backgrounds(folder):
@@ -404,9 +422,8 @@ class Launcher:
         self.cursor_job = None  # imleci gizleyecek zamanlayici
         self.mouse_pos = root.winfo_pointerxy()  # gercek hareket fark edilsin diye
         root.title("Super VCD 300")
-        width, height = self.window_size()
-        root.geometry(f"{width}x{height}")  # pencereli moda donunce bu boyut
-        root.minsize(width // 2, height // 2)
+        root.geometry(f"{W}x{H}")  # pencereli moda donunce bu boyut
+        root.minsize(W // 2, H // 2)
         self.fullscreen = True
         root.attributes("-fullscreen", True)
         self.scale, self.dx, self.dy = 1.0, 0, 0
@@ -427,9 +444,6 @@ class Launcher:
         self.wide = settings["wide"]
         self.games = load_files(ROMS, (".nes",)) if settings["custom"] else load_games(ROMS)
 
-    def window_size(self):
-        return (round(H * 16 / 9) if self.wide else W), H
-
     def hide_cursor(self):
         self.cursor_job = None
         self.canvas.config(cursor="none")
@@ -448,16 +462,15 @@ class Launcher:
     def center_window(self):
         """Pencereyi ekranin tam ortasina koyar."""
         self.root.update_idletasks()
-        width, height = self.window_size()
-        x = max(0, (self.root.winfo_screenwidth() - width) // 2)
-        y = max(0, (self.root.winfo_screenheight() - height) // 2)
-        self.root.geometry(f"{width}x{height}+{x}+{y}")
+        x = max(0, (self.root.winfo_screenwidth() - W) // 2)
+        y = max(0, (self.root.winfo_screenheight() - H) // 2)
+        self.root.geometry(f"{W}x{H}+{x}+{y}")
 
     def open_menu(self):
         self.ready = True
         self.draw()
 
-    # Her sey 640x480'e gore yerlestirilir; 16:9'da cizilen sayfa yatayda yayilir
+    # Her sey 640x480'e gore yerlestirilir; esnek modda sayfa pencereyi doldurur
     def background(self, page, size):
         if not self.backgrounds:
             return Image.new("RGB", size, "#ffbb22")
@@ -501,17 +514,20 @@ class Launcher:
         width, height = self.canvas.winfo_width(), self.canvas.winfo_height()
         if width <= 1 or height <= 1:  # pencere henuz olusmadi
             width, height = W, H
-        base_width = H * 16 / 9 if self.wide else W
-        scale = min(width / base_width, height / H)
-        size = (max(1, round(base_width * scale)), max(1, round(H * scale)))
+        if self.wide:  # esnek: pencere ne boyuttaysa o
+            size = (width, height)
+        else:
+            scale = min(width / W, height / H)
+            size = (max(1, round(W * scale)), max(1, round(H * scale)))
         self.center = (width // 2, height // 2)
         if not self.ready:
             self.old = None
             self.show_frame(Image.new("RGB", size, BLANK))
             return
         page = self.index // PER_PAGE
-        # sayfa hep 4:3 cizilir, 16:9'da istenen boyuta stretch edilir
-        drawn = (size[0], max(1, round(size[0] * H / W)))
+        # sayfa hep 4:3 cizilir, esnek modda istenen boyuta stretch edilir
+        wide_side = max(size[0], round(size[1] * W / H))
+        drawn = (wide_side, max(1, round(wide_side * H / W)))
         self.target = self.render(page, drawn)
         if drawn != size:
             self.target = self.target.resize(size, Image.BICUBIC)
@@ -570,14 +586,8 @@ class Launcher:
             if not self.fullscreen:
                 self.center_window()
         elif key == "F5":
-            was_wide = self.wide
             self.load_config()
             self.index = first_game(self.games)
-            if self.wide != was_wide:
-                width, height = self.window_size()
-                self.root.minsize(width // 2, height // 2)
-                if not self.fullscreen:
-                    self.center_window()
         elif key == "Escape":
             self.root.destroy()
             return
@@ -592,8 +602,9 @@ class Launcher:
         # launcher pencereliyse oyun da ayni yer ve boyutta acilir
         self.game_rect = None if self.fullscreen else window_rect(self.root)
         options = ["/fullscreen"] if self.fullscreen else []
-        # Mesen bu ayari kaydettigi icin 4:3'te de acikca yollaniyor
-        options.append(f"--video.aspectRatio={'Widescreen' if self.wide else 'Standard'}")
+        if not (self.wide and set_mesen_stretch(SETTINGS, self.game_ratio())):
+            # Mesen bu ayari kaydettigi icin 4:3'te de acikca yollaniyor
+            options.append(f"--video.aspectRatio={'Widescreen' if self.wide else 'Standard'}")
         self.cover()
         try:
             self.process = subprocess.Popen(
@@ -605,6 +616,13 @@ class Launcher:
         self.escape_was_down = escape_down()
         self.root.withdraw()  # launcher gizlensin
         self.root.after(100, self.watch)
+
+    def game_ratio(self):
+        """Oyunun dolduracagi alanin en/boy orani."""
+        if self.fullscreen:
+            return self.root.winfo_screenwidth() / self.root.winfo_screenheight()
+        menu = MENU_BAR * self.root.winfo_fpixels("1i") / 96
+        return self.canvas.winfo_width() / max(1, self.canvas.winfo_height() - menu)
 
     def cover(self):
         """Emulator pencereden tam ekrana gecerken gorunmesin diye siyah perde."""
