@@ -1,4 +1,5 @@
 """Retro oyun menüsü: 'roms' klasöründeki .nes dosyalarını listeler, emülatörde açar."""
+import configparser
 import json
 import re
 import subprocess
@@ -17,6 +18,19 @@ ROMS = BASE / "roms"
 EMULATOR = BASE / "Mesen.exe"
 BACKGROUNDS = BASE / "arkaplan"  # 1.png, 2.png ... sayfa sirasiyla doner
 PAGES_FILE = BASE / "pages.txt"  # sayfa sayfa oyun listesi; listede olmayan romlar en sondaki sayfalara eklenir
+CONFIG_FILE = BASE / "settings.ini"  # yoksa ilk acilista olusturulur
+CONFIG_TEMPLATE = """; Super VCD 300 ayarlari
+; Degistirince launcher'i yeniden ac ya da menude F5'e bas.
+
+[ayarlar]
+; default = pages.txt'deki hazir oyun listesi ve sirasi
+; custom  = roms klasorundeki butun oyunlar alfabetik sirayla
+List = default
+
+; 4:3  = orijinal goruntu
+; 16:9 = menu ve oyunlar genis ekrana yayilir
+AspectRatio = 4:3
+"""
 # Listede ayni oyunun farkli yazilmis halleri: rom hangisiyle adlandirilmissa ikisi de onu acar
 NAME_ALIASES = (
     ("Dhexdes", "Dhexbian"), ("Gleimos", "Geimos"), ("Gygroone", "Gyrgroone"),
@@ -118,6 +132,25 @@ def load_games(folder, pages_file=PAGES_FILE):
                 used.add(rom)
     games.extend(rom for rom in roms if rom not in used)  # yeni oyunlar listenin bittigi yerden baslar
     return games
+
+
+def load_settings(path):
+    """settings.ini'yi okur. Dosya ya da deger bozuksa default'a doner."""
+    if not path.exists():
+        try:
+            path.write_text(CONFIG_TEMPLATE, encoding="utf-8")
+        except OSError:
+            pass
+    parser = configparser.ConfigParser(interpolation=None, inline_comment_prefixes=(";", "#"))
+    try:
+        parser.read_string(path.read_text(encoding="utf-8-sig"))
+    except (OSError, UnicodeError, configparser.Error):
+        parser = configparser.ConfigParser()
+
+    def value(key):
+        return parser.get("ayarlar", key, fallback="").strip().lower()
+
+    return {"custom": value("list") == "custom", "wide": value("aspectratio") == "16:9"}
 
 
 def load_backgrounds(folder):
@@ -354,7 +387,7 @@ class Controls:
 class Launcher:
     def __init__(self, root):
         self.root = root
-        self.games = load_games(ROMS)
+        self.load_config()
         self.controls = Controls(SETTINGS)
         self.index = first_game(self.games)
         self.backgrounds = load_backgrounds(BACKGROUNDS)
@@ -371,8 +404,9 @@ class Launcher:
         self.cursor_job = None  # imleci gizleyecek zamanlayici
         self.mouse_pos = root.winfo_pointerxy()  # gercek hareket fark edilsin diye
         root.title("Super VCD 300")
-        root.geometry(f"{W}x{H}")  # pencereli moda donunce bu boyut
-        root.minsize(W // 2, H // 2)
+        width, height = self.window_size()
+        root.geometry(f"{width}x{height}")  # pencereli moda donunce bu boyut
+        root.minsize(width // 2, height // 2)
         self.fullscreen = True
         root.attributes("-fullscreen", True)
         self.scale, self.dx, self.dy = 1.0, 0, 0
@@ -386,6 +420,15 @@ class Launcher:
         root.focus_force()
         self.draw()
         root.after(400, self.open_menu)
+
+    def load_config(self):
+        """settings.ini'ye gore oyun listesini ve goruntu oranini yukler."""
+        settings = load_settings(CONFIG_FILE)
+        self.wide = settings["wide"]
+        self.games = load_files(ROMS, (".nes",)) if settings["custom"] else load_games(ROMS)
+
+    def window_size(self):
+        return (round(H * 16 / 9) if self.wide else W), H
 
     def hide_cursor(self):
         self.cursor_job = None
@@ -405,15 +448,16 @@ class Launcher:
     def center_window(self):
         """Pencereyi ekranin tam ortasina koyar."""
         self.root.update_idletasks()
-        x = max(0, (self.root.winfo_screenwidth() - W) // 2)
-        y = max(0, (self.root.winfo_screenheight() - H) // 2)
-        self.root.geometry(f"{W}x{H}+{x}+{y}")
+        width, height = self.window_size()
+        x = max(0, (self.root.winfo_screenwidth() - width) // 2)
+        y = max(0, (self.root.winfo_screenheight() - height) // 2)
+        self.root.geometry(f"{width}x{height}+{x}+{y}")
 
     def open_menu(self):
         self.ready = True
         self.draw()
 
-    # Her sey 640x480'e gore yerlestirilir, scale ile pencereye uyarlanir
+    # Her sey 640x480'e gore yerlestirilir; 16:9'da cizilen sayfa yatayda yayilir
     def background(self, page, size):
         if not self.backgrounds:
             return Image.new("RGB", size, "#ffbb22")
@@ -457,15 +501,20 @@ class Launcher:
         width, height = self.canvas.winfo_width(), self.canvas.winfo_height()
         if width <= 1 or height <= 1:  # pencere henuz olusmadi
             width, height = W, H
-        scale = min(width / W, height / H)
-        size = (max(1, round(W * scale)), max(1, round(H * scale)))
+        base_width = H * 16 / 9 if self.wide else W
+        scale = min(width / base_width, height / H)
+        size = (max(1, round(base_width * scale)), max(1, round(H * scale)))
         self.center = (width // 2, height // 2)
         if not self.ready:
             self.old = None
             self.show_frame(Image.new("RGB", size, BLANK))
             return
         page = self.index // PER_PAGE
-        self.target = self.render(page, size)
+        # sayfa hep 4:3 cizilir, 16:9'da istenen boyuta stretch edilir
+        drawn = (size[0], max(1, round(size[0] * H / W)))
+        self.target = self.render(page, drawn)
+        if drawn != size:
+            self.target = self.target.resize(size, Image.BICUBIC)
         if page != self.page:  # acilista ve sayfa degisince gecis baslar
             self.page = page
             self.old = self.frame or Image.new("RGB", size, BLANK)
@@ -521,8 +570,14 @@ class Launcher:
             if not self.fullscreen:
                 self.center_window()
         elif key == "F5":
-            self.games = load_games(ROMS)
+            was_wide = self.wide
+            self.load_config()
             self.index = first_game(self.games)
+            if self.wide != was_wide:
+                width, height = self.window_size()
+                self.root.minsize(width // 2, height // 2)
+                if not self.fullscreen:
+                    self.center_window()
         elif key == "Escape":
             self.root.destroy()
             return
@@ -537,6 +592,8 @@ class Launcher:
         # launcher pencereliyse oyun da ayni yer ve boyutta acilir
         self.game_rect = None if self.fullscreen else window_rect(self.root)
         options = ["/fullscreen"] if self.fullscreen else []
+        # Mesen bu ayari kaydettigi icin 4:3'te de acikca yollaniyor
+        options.append(f"--video.aspectRatio={'Widescreen' if self.wide else 'Standard'}")
         self.cover()
         try:
             self.process = subprocess.Popen(
