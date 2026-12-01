@@ -13,7 +13,7 @@ from functools import lru_cache
 from pathlib import Path
 from tkinter import messagebox
 
-from PIL import Image, ImageDraw, ImageFont, ImageTk
+from PIL import Image, ImageDraw, ImageFont, ImageStat, ImageTk
 
 # exe olarak derlenince roms ve emulator exe'nin yaninda dursun
 BASE = Path(sys.executable if getattr(sys, "frozen", False) else __file__).resolve().parent
@@ -451,13 +451,19 @@ def load_about(folder):
     return background, filled, disc.getchannel("A"), label
 
 
+def overlay_lut(blend):
+    """Photoshop "overlay" karisiminin tek renk kanali icin tablosu."""
+    return [round(2 * base * blend / 255) if base < 128
+            else round(255 - 2 * (255 - base) * (255 - blend) / 255) for base in range(256)]
+
+
 class About:
     """Arkada donen disk, ortada sabit D4 yazisi."""
 
     # verilen gorsellerden olculen degerler (disc.webp pikseli)
-    PIVOT = (601, 604)           # disk gorselinde donme merkezi
+    PIVOT = (601.5, 605.5)       # diskin ortasindaki deligin merkezi (donme merkezi)
     REFERENCE = 1191             # d4.png'nin cizildigi ornekte disk capi
-    LABEL_CENTER = (208.5, 180)  # d4.png icinde "D4" yazisinin ortasi
+    LABEL_CENTER = (207.6, 179.9)  # d4.png icinde "D4" ortasi; buyutursen yazi sola / yukari kayar
     pool = None
 
     def __init__(self, assets, size, wide):
@@ -480,6 +486,9 @@ class About:
         self.label = label.resize(
             (max(1, round(label.width * label_scale)),
              max(1, round(label.height * label_scale))), Image.LANCZOS)
+        # overlay karisimi: koyu zemin acik yaziyla parlar, dokusu altindan gorunur
+        self.label_alpha = self.label.getchannel("A")
+        self.label_luts = [overlay_lut(channel) for channel in self.label_color(self.label)]
         self.label_pos = (round(self.pivot[0] - self.LABEL_CENTER[0] * label_scale),
                           round(self.pivot[1] - self.LABEL_CENTER[1] * label_scale))
 
@@ -512,14 +521,46 @@ class About:
         """Diskin bulundugu karenin verilen acidaki hali."""
         image = self.under.copy()
         image.paste(self.rotate(angle), (0, 0), self.mask)
-        image.paste(self.label, self.label_pos, self.label)
+        x, y = self.label_pos
+        under = image.crop((x, y, x + self.label.width, y + self.label.height))
+        blended = under.point(self.label_luts[0] + self.label_luts[1] + self.label_luts[2])
+        image.paste(blended, self.label_pos, self.label_alpha)
         return image
+
+    @staticmethod
+    def label_color(label):
+        """Yazinin rengi: tam opak piksellerin ortalamasi."""
+        solid = label.getchannel("A").point(lambda value: 255 if value > 200 else 0)
+        stat = ImageStat.Stat(label.convert("RGB"), solid if solid.getbbox() else None)
+        return [round(value) for value in stat.mean]
 
     def still(self, angle):
         """Gecis efekti icin sayfanin tamami."""
         image = self.page.copy()
         image.paste(self.frame(angle), self.origin)
         return image
+
+
+def rename_game_window(pid, name):
+    """Emulatorun "MesenCE - Oyun" basligini sadece oyun adina cevirir."""
+    if sys.platform != "win32":
+        return
+    import ctypes
+    from ctypes import wintypes
+    user32 = ctypes.windll.user32
+    callback_type = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+    def visit(window, _):
+        owner = wintypes.DWORD()
+        user32.GetWindowThreadProcessId(window, ctypes.byref(owner))
+        if owner.value == pid and user32.IsWindowVisible(window):
+            text = ctypes.create_unicode_buffer(512)
+            user32.GetWindowTextW(window, text, 512)
+            if text.value.startswith("Mesen"):  # ayar ve diyalog pencerelerine dokunma
+                user32.SetWindowTextW(window, name)
+        return True
+
+    user32.EnumWindows(callback_type(visit), 0)
 
 
 class Launcher:
@@ -818,6 +859,7 @@ class Launcher:
             self.uncover()
             messagebox.showerror("Hata", f"Oyun açılamadı:\n{error}")
             return
+        self.game_name = title(self.games[self.index], self.index + 1)
         self.escape_was_down = escape_down()
         self.leaving = None  # Esc ile cikis basladiysa zamani
         if self.job:
@@ -869,6 +911,7 @@ class Launcher:
     def watch(self):
         pressed = escape_down()
         if self.process.poll() is None:
+            rename_game_window(self.process.pid, self.game_name)  # Mesen geri yazarsa yine degisir
             if pressed and not self.escape_was_down:
                 if self.leaving is None:
                     self.cover()  # once perde, sonra kapatma: masaustu gorunmez
