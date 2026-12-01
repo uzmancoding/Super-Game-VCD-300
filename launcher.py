@@ -42,6 +42,8 @@ WIPE_SECONDS = 0.7  # sayfa gecis suresi; buyutursen efekt yavaslar
 BLANK = "black"  # acilistaki bos ekran
 SETTLE_SECONDS = 0.5   # oyun yerine oturduktan sonra perdenin bekleme suresi
 CURTAIN_SECONDS = 4.0  # oyun penceresi algilanamazsa perde en gec bu surede kalkar
+RETURN_SECONDS = 0.3   # oyundan donerken menu hazirlanana kadar perdenin bekleme suresi
+CLOSE_SECONDS = 2.0    # emulator kapanmazsa (soru penceresi vb.) cikis perdesi bu surede kalkar
 CURSOR_HIDE_SECONDS = 2.0  # menude mouse bu kadar durursa imlec gizlenir
 # Menu tuslari Mesen'in ayar dosyasindan (NES, 1. oyuncu) okunur; Mesen'de degisince burada da degisir
 SETTINGS = EMULATOR.with_name("settings.json")
@@ -638,7 +640,7 @@ class Launcher:
             messagebox.showerror("Hata", f"Oyun açılamadı:\n{error}")
             return
         self.escape_was_down = escape_down()
-        # Launcher gizlenmez, oyunun arkasinda siyah bekler: cikista masaustu gorunmez
+        self.leaving = None  # Esc ile cikis basladiysa zamani
         if self.job:
             self.root.after_cancel(self.job)
             self.job = None
@@ -646,7 +648,8 @@ class Launcher:
         self.root.after(30, self.watch)
 
     def cover(self):
-        """Emulator pencereden tam ekrana gecerken gorunmesin diye siyah perde."""
+        """Oyuna girip cikarken pencere gecisleri gorunmesin diye siyah perde."""
+        self.uncover()
         curtain = tk.Toplevel(self.root, bg="black", cursor="none")
         curtain.overrideredirect(True)
         if self.game_rect:
@@ -678,6 +681,7 @@ class Launcher:
             self.ready_at = now
         settled = self.ready_at is not None and now - self.ready_at >= SETTLE_SECONDS
         if settled or now - self.covered_at >= CURTAIN_SECONDS:
+            self.root.withdraw()  # oyun yerine oturdu, launcher tamamen gizlensin
             focus_game(self.process.pid)
             self.uncover()
         else:
@@ -686,10 +690,17 @@ class Launcher:
     def watch(self):
         pressed = escape_down()
         if self.process.poll() is None:
-            if self.curtain:
-                self.check_curtain()
             if pressed and not self.escape_was_down:
+                if self.leaving is None:
+                    self.cover()  # once perde, sonra kapatma: masaustu gorunmez
+                    self.leaving = time.monotonic()
                 close_windows(self.process.pid)
+            elif self.leaving is not None:
+                if time.monotonic() - self.leaving >= CLOSE_SECONDS:
+                    self.leaving = None
+                    self.uncover()
+            elif self.curtain:
+                self.check_curtain()
         elif not pressed:  # Esc birakilmadan donersek menu de kapanir
             self.process = None
             self.show()
@@ -697,15 +708,21 @@ class Launcher:
         self.escape_was_down = pressed
         self.root.after(30 if self.curtain else 100, self.watch)
 
+    def drop(self, curtain):
+        if self.curtain is curtain:  # bu arada yeni perde acildiysa ona dokunma
+            self.uncover()
+
     def show(self):
         self.controls.refresh()
         self.mouse_pos = self.root.winfo_pointerxy()
         self.hide_cursor()  # menuye donunce de mouse oynamadikca gizli
-        self.uncover()
         self.root.deiconify()  # oyun sirasinda simge durumuna alindiysa geri getirir
         self.root.lift()
         self.root.focus_force()
         self.draw()
+        if self.curtain:  # menu cizilip pencere oturduktan sonra perde kalkar
+            self.curtain.lift()
+            self.root.after(int(RETURN_SECONDS * 1000), self.drop, self.curtain)
 
 
 def report():
