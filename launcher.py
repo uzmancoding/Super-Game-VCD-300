@@ -407,6 +407,24 @@ def focus_game(pid):
     user32.EnumWindows(callback_type(visit), 0)
 
 
+def force_foreground(root):
+    """Windows odagi vermek istemese de launcher penceresini aktif pencere yapar."""
+    if sys.platform != "win32":
+        return
+    import ctypes
+    user32 = ctypes.windll.user32
+    window = user32.GetAncestor(root.winfo_id(), 2)  # GA_ROOT
+    ours = ctypes.windll.kernel32.GetCurrentThreadId()
+    active = user32.GetWindowThreadProcessId(user32.GetForegroundWindow(), None)
+    # aktif pencerenin girdi kuyruguna gecici baglanmak odak kilidini asar
+    attached = bool(active and active != ours and user32.AttachThreadInput(ours, active, True))
+    user32.mouse_event(0x0001, 0, 0, 0, 0)  # sifir piksellik hareket: "son girdi bizde"
+    user32.BringWindowToTop(window)
+    user32.SetForegroundWindow(window)
+    if attached:
+        user32.AttachThreadInput(ours, active, False)
+
+
 class Launcher:
     def __init__(self, root):
         self.root = root
@@ -711,6 +729,13 @@ class Launcher:
     def drop(self, curtain):
         if self.curtain is curtain:  # bu arada yeni perde acildiysa ona dokunma
             self.uncover()
+            self.grab_focus()  # perde kalkinca odak baska yere kacmasin
+
+    def grab_focus(self):
+        if self.process:  # bu arada yeni oyun acildiysa odak onda kalsin
+            return
+        force_foreground(self.root)
+        self.root.focus_force()
 
     def show(self):
         self.controls.refresh()
@@ -718,8 +743,9 @@ class Launcher:
         self.hide_cursor()  # menuye donunce de mouse oynamadikca gizli
         self.root.deiconify()  # oyun sirasinda simge durumuna alindiysa geri getirir
         self.root.lift()
-        self.root.focus_force()
         self.draw()
+        self.root.update()  # pencere ekrana gelmeden odak verilemez
+        self.grab_focus()
         if self.curtain:  # menu cizilip pencere oturduktan sonra perde kalkar
             self.curtain.lift()
             self.root.after(int(RETURN_SECONDS * 1000), self.drop, self.curtain)
