@@ -1,11 +1,14 @@
-"""Retro oyun menüsü: 'roms' klasöründeki .nes dosyalarını listeler, emülatörde açar."""
+"""Retro oyun menüsü: 'Roms' klasöründeki .nes dosyalarını listeler, emülatörde açar."""
 import configparser
 import json
+import math
+import os
 import re
 import subprocess
 import sys
 import time
 import tkinter as tk
+from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache
 from pathlib import Path
 from tkinter import messagebox
@@ -14,7 +17,7 @@ from PIL import Image, ImageDraw, ImageFont, ImageTk
 
 # exe olarak derlenince roms ve emulator exe'nin yaninda dursun
 BASE = Path(sys.executable if getattr(sys, "frozen", False) else __file__).resolve().parent
-ROMS = BASE / "roms"
+ROMS = BASE / "Roms"
 # ikon ve about gorselleri exe'nin icine gomulur, derlenince gecici klasorden okunur
 ASSETS = Path(getattr(sys, "_MEIPASS", BASE))
 ICON = ASSETS / "icon.ico"
@@ -22,8 +25,10 @@ ABOUT = ASSETS / "about"
 APP_NAME = "Super Game VCD 300"
 SPIN_DEGREES = 90      # about sayfasinda diskin saniyedeki donus acisi
 DISC_FILL = 0.94       # diskin sayfa yuksekligine orani
+SPIN_FPS = 60          # donus animasyonunun hedef kare hizi
+WORKERS = max(1, min(4, os.cpu_count() or 1))  # diski dondururken kullanilan cekirdek sayisi
 EMULATOR = BASE / "Mesen.exe"
-BACKGROUNDS = BASE / "arkaplan"  # 1.png, 2.png ... sayfa sirasiyla doner
+BACKGROUNDS = BASE / "Backgrounds"  # 1.jpg, 2.jpg ... sayfa sirasiyla doner
 PAGES_FILE = BASE / "pages.txt"  # sayfa sayfa oyun listesi; listede olmayan romlar en sondaki sayfalara eklenir
 CONFIG_FILE = BASE / "settings.ini"  # yoksa ilk acilista olusturulur
 CONFIG_TEMPLATE = """; Super Game VCD 300 ayarlari
@@ -31,7 +36,7 @@ CONFIG_TEMPLATE = """; Super Game VCD 300 ayarlari
 
 [ayarlar]
 ; default = pages.txt'deki hazir oyun listesi ve sirasi
-; custom  = roms klasorundeki butun oyunlar alfabetik sirayla
+; custom  = Roms klasorundeki butun oyunlar alfabetik sirayla
 List = default
 
 ; 4:3  = orijinal goruntu
@@ -436,7 +441,7 @@ def load_about(folder):
     """About sayfasinin gorsellerini hazirlar. Eksik ya da bozuksa None."""
     try:
         background = Image.open(folder / "background.jpg").convert("RGB")
-        disc = Image.open(folder / "disc.png").convert("RGBA")
+        disc = Image.open(folder / "disc.webp").convert("RGBA")
         label = Image.open(folder / "d4.png").convert("RGBA")
     except OSError:
         return None
@@ -449,11 +454,11 @@ def load_about(folder):
 class About:
     """Arkada donen disk, ortada sabit D4 yazisi."""
 
-    # verilen gorsellerden olculen degerler (piksel)
-    PIVOT = (1020, 1025)             # disk gorselinde donme merkezi
-    REFERENCE = 2022                 # d4.png'nin cizildigi ornekte disk capi
-    LABEL_BOX = (683, 721, 1376, 1336)  # d4.png'nin dolu kismi
-    LABEL_CENTER = (1037, 1027)      # "D4" yazisinin ortasi
+    # verilen gorsellerden olculen degerler (disc.webp pikseli)
+    PIVOT = (601, 604)           # disk gorselinde donme merkezi
+    REFERENCE = 1191             # d4.png'nin cizildigi ornekte disk capi
+    LABEL_CENTER = (208.5, 180)  # d4.png icinde "D4" yazisinin ortasi
+    pool = None
 
     def __init__(self, assets, size, wide):
         background, filled, mask, label = assets
@@ -472,19 +477,48 @@ class About:
         x, y = self.origin
         self.under = self.page.crop((x, y, x + disc_size[0], y + disc_size[1]))
         label_scale = diameter / self.REFERENCE
-        left, top, right, bottom = self.LABEL_BOX
-        self.label = label.crop(self.LABEL_BOX).resize(
-            (max(1, round((right - left) * label_scale)),
-             max(1, round((bottom - top) * label_scale))), Image.LANCZOS)
-        self.label_pos = (round(self.pivot[0] - (self.LABEL_CENTER[0] - left) * label_scale),
-                          round(self.pivot[1] - (self.LABEL_CENTER[1] - top) * label_scale))
+        self.label = label.resize(
+            (max(1, round(label.width * label_scale)),
+             max(1, round(label.height * label_scale))), Image.LANCZOS)
+        self.label_pos = (round(self.pivot[0] - self.LABEL_CENTER[0] * label_scale),
+                          round(self.pivot[1] - self.LABEL_CENTER[1] * label_scale))
+
+    def rotate(self, angle):
+        """Diski saat yonunde dondurur; yatay seritlere bolup cekirdeklere paylastirir."""
+        radians = math.radians(angle % 360)
+        cos, sin = math.cos(radians), math.sin(radians)
+        cx, cy = self.pivot
+        a, b, d, e = cos, sin, -sin, cos
+        c = cx - a * cx - b * cy
+        f = cy - d * cx - e * cy
+        width, height = self.disc.size
+        edges = [height * i // WORKERS for i in range(WORKERS + 1)]
+
+        def strip(i):
+            top = edges[i]
+            return self.disc.transform((width, edges[i + 1] - top), Image.AFFINE,
+                                       (a, b, c + b * top, d, e, f + e * top), Image.BILINEAR)
+
+        if WORKERS == 1:
+            return strip(0)
+        if About.pool is None:
+            About.pool = ThreadPoolExecutor(WORKERS)
+        turned = Image.new("RGB", self.disc.size)
+        for top, part in zip(edges, About.pool.map(strip, range(WORKERS))):
+            turned.paste(part, (0, top))
+        return turned
 
     def frame(self, angle):
-        """Diskin bulundugu karenin verilen acidaki hali (saat yonunde)."""
-        turned = self.disc.rotate(-angle, Image.BILINEAR, center=self.pivot)
+        """Diskin bulundugu karenin verilen acidaki hali."""
         image = self.under.copy()
-        image.paste(turned, (0, 0), self.mask)
+        image.paste(self.rotate(angle), (0, 0), self.mask)
         image.paste(self.label, self.label_pos, self.label)
+        return image
+
+    def still(self, angle):
+        """Gecis efekti icin sayfanin tamami."""
+        image = self.page.copy()
+        image.paste(self.frame(angle), self.origin)
         return image
 
 
@@ -509,6 +543,7 @@ class Launcher:
         self.about = None  # about sayfasi acikken About nesnesi
         self.about_open = False
         self.spin_job = None
+        self.angle = 0.0  # diskin su anki acisi
         self.process = None
         self.curtain = None  # oyun acilirken ustte duran siyah perde
         self.cursor_job = None  # imleci gizleyecek zamanlayici
@@ -587,10 +622,10 @@ class Launcher:
 
         text(56, 89, "GAME MENU", 29)
         if not any(game is not None for game in self.games):
-            text(85, 145, "'roms' klasörüne .nes at, F5'e bas.", 18)
+            text(85, 145, "'Roms' klasörüne .nes at, F5'e bas.", 18)
         start = page * PER_PAGE
         for row, game in enumerate(self.games[start:start + PER_PAGE]):
-            if game is None:  # listede var ama roms'ta olmayan oyunun yeri bos kalir
+            if game is None:  # listede var ama Roms'ta olmayan oyunun yeri bos kalir
                 continue
             number = start + row + 1
             name = title(game, number)
@@ -616,23 +651,27 @@ class Launcher:
             scale = min(width / W, height / H)
             size = (max(1, round(W * scale)), max(1, round(H * scale)))
         self.center = (width // 2, height // 2)
-        if self.about_open:
-            self.draw_about(size)
-            return
         if not self.ready or self.process:  # acilista ve oyun acikken bos ekran
             self.old = self.source = None
             self.show_frame(Image.new("RGB", size, BLANK))
             return
-        page = self.index // PER_PAGE
+        page = "about" if self.about_open else self.index // PER_PAGE
         new_page = page != self.page
         if new_page and self.source:  # gecis bitmeden yenisi: ekrandaki yarim hal alta alinir
             self.frame = wipe(self.old, self.target, self.edge / self.target.height)
-        # sayfa hep 4:3 cizilir, esnek modda istenen boyuta stretch edilir
-        wide_side = max(size[0], round(size[1] * W / H))
-        drawn = (wide_side, max(1, round(wide_side * H / W)))
-        self.target = self.render(page, drawn)
-        if drawn != size:
-            self.target = self.target.resize(size, Image.BICUBIC)
+        if self.about_open:
+            key = (size, self.wide)
+            if self.about is None or self.about_key != key:
+                self.about = About(self.about_assets, size, self.wide)
+                self.about_key = key
+            self.target = self.about.still(self.angle)
+        else:
+            # sayfa hep 4:3 cizilir, esnek modda istenen boyuta stretch edilir
+            wide_side = max(size[0], round(size[1] * W / H))
+            drawn = (wide_side, max(1, round(wide_side * H / W)))
+            self.target = self.render(page, drawn)
+            if drawn != size:
+                self.target = self.target.resize(size, Image.BICUBIC)
         if new_page:  # acilista ve sayfa degisince gecis baslar
             self.page = page
             self.old = self.frame or Image.new("RGB", size, BLANK)
@@ -645,8 +684,9 @@ class Launcher:
         if self.job:
             self.root.after_cancel(self.job)
             self.job = None
+        self.stop_spin()
         if self.old is None:
-            self.show_frame(self.target)
+            self.finish()
             return
         if self.old.size != self.target.size:  # gecis sirasinda boyut degisti
             self.old = self.old.resize(self.target.size)
@@ -656,7 +696,7 @@ class Launcher:
             progress = (time.monotonic() - self.started) / WIPE_SECONDS
         if progress >= 1:
             self.old = self.source = None
-            self.show_frame(self.target)
+            self.finish()
             return
         edge = round(height * max(progress, 0))
         if self.source is None:  # hazirlik: alttaki ve ustteki resim bir kere olusturulur
@@ -671,35 +711,41 @@ class Launcher:
             self.edge = edge
         self.job = self.root.after(8, self.animate)
 
+    def finish(self):
+        """Gecis bitti: sayfayi goster, about sayfasiysa diski dondurmeye basla."""
+        self.show_frame(self.target)
+        if self.about_open:
+            self.start_spin()
+
     def toggle_about(self):
         if not self.about_open:
             if self.about_assets is None:
                 self.about_assets = load_about(ABOUT)
             if self.about_assets is None:
                 return  # gorseller yoksa sayfa acilmaz
+            self.angle = 0.0
+        elif self.spin_job:  # kapanis gecisi diskin o anki halinden baslar
+            self.frame = self.about.still(self.angle)
+        self.stop_spin()
         self.about_open = not self.about_open
-        if self.job:
-            self.root.after_cancel(self.job)
-            self.job = None
-        self.old = self.source = None  # yarim kalan sayfa gecisi biter
-        self.stop_spin()
-        self.about = None
 
-    def draw_about(self, size):
-        self.stop_spin()
-        self.about = About(self.about_assets, size, self.wide)
-        self.show_frame(self.about.page)
-        x = self.center[0] - size[0] // 2 + self.about.origin[0]
-        y = self.center[1] - size[1] // 2 + self.about.origin[1]
-        self.disc_photo = ImageTk.PhotoImage(self.about.under)
+    def start_spin(self):
+        x = self.center[0] - self.target.width // 2 + self.about.origin[0]
+        y = self.center[1] - self.target.height // 2 + self.about.origin[1]
+        self.disc_photo = ImageTk.PhotoImage(self.about.frame(self.angle))
         self.canvas.create_image(x, y, image=self.disc_photo, anchor="nw")
+        now = time.monotonic()
+        self.spin_origin = now - self.angle / SPIN_DEGREES
+        self.next_frame = now
         self.spin()
 
     def spin(self):
-        started = time.monotonic()
-        self.disc_photo.paste(self.about.frame(started * SPIN_DEGREES % 360))
-        spent = int((time.monotonic() - started) * 1000)
-        self.spin_job = self.root.after(max(1, 16 - spent), self.spin)
+        self.angle = (time.monotonic() - self.spin_origin) * SPIN_DEGREES % 360
+        self.disc_photo.paste(self.about.frame(self.angle))
+        # kareler sabit araliklarla planlanir; yetisemezse birikme yapmaz
+        now = time.monotonic()
+        self.next_frame = max(self.next_frame + 1 / SPIN_FPS, now)
+        self.spin_job = self.root.after(max(1, round((self.next_frame - now) * 1000)), self.spin)
 
     def stop_spin(self):
         if self.spin_job:
@@ -716,7 +762,7 @@ class Launcher:
         if self.process:  # oyun acikken menu tus dinlemez
             return
         key = event.keysym
-        if key == "F10" or (self.about_open and key == "Escape"):
+        if (key == "F10" and self.ready) or (self.about_open and key == "Escape"):
             self.toggle_about()
             self.draw()
             return "break"  # Windows'un F10 menu davranisi devreye girmesin
@@ -867,15 +913,15 @@ class Launcher:
 
 
 def report():
-    """python launcher.py --check : listeyle roms klasorunu karsilastirir."""
+    """python launcher.py --check : listeyle Roms klasorunu karsilastirir."""
     roms = load_files(ROMS, (".nes",))
     layout = read_pages(PAGES_FILE)
     games = load_games(ROMS)
-    print(f"roms klasorunde {len(roms)} rom, {PAGES_FILE.name}'de {len(layout)} sayfa var.")
+    print(f"Roms klasorunde {len(roms)} rom, {PAGES_FILE.name}'de {len(layout)} sayfa var.")
     fixed = len(layout) * PER_PAGE
     missing = [(i // PER_PAGE + 1, i % PER_PAGE + 1, layout[i // PER_PAGE][i % PER_PAGE])
                for i in range(fixed) if games[i] is None and layout[i // PER_PAGE][i % PER_PAGE]]
-    print(f"\nListede olup roms'ta bulunamayan ({len(missing)}):")
+    print(f"\nListede olup Roms'ta bulunamayan ({len(missing)}):")
     for page, row, name in missing:
         print(f"  sayfa {page}, sira {row}: {name}")
     print(f"\nListede olmayan, {len(layout) + 1}. sayfadan baslayan yeni oyunlar ({len(games) - fixed}):")
@@ -894,6 +940,8 @@ if __name__ == "__main__":
             ctypes.windll.shcore.SetProcessDpiAwareness(1)
         except (AttributeError, OSError):
             pass
+    if sys.platform == "win32":  # zamanlayici 15 ms yerine 1 ms hassas olsun: animasyon akar
+        ctypes.windll.winmm.timeBeginPeriod(1)
     window = tk.Tk()
     Launcher(window)
     window.mainloop()
