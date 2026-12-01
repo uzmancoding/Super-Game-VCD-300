@@ -15,11 +15,18 @@ from PIL import Image, ImageDraw, ImageFont, ImageTk
 # exe olarak derlenince roms ve emulator exe'nin yaninda dursun
 BASE = Path(sys.executable if getattr(sys, "frozen", False) else __file__).resolve().parent
 ROMS = BASE / "roms"
+# ikon ve about gorselleri exe'nin icine gomulur, derlenince gecici klasorden okunur
+ASSETS = Path(getattr(sys, "_MEIPASS", BASE))
+ICON = ASSETS / "icon.ico"
+ABOUT = ASSETS / "about"
+APP_NAME = "Super Game VCD 300"
+SPIN_DEGREES = 90      # about sayfasinda diskin saniyedeki donus acisi
+DISC_FILL = 0.94       # diskin sayfa yuksekligine orani
 EMULATOR = BASE / "Mesen.exe"
 BACKGROUNDS = BASE / "arkaplan"  # 1.png, 2.png ... sayfa sirasiyla doner
 PAGES_FILE = BASE / "pages.txt"  # sayfa sayfa oyun listesi; listede olmayan romlar en sondaki sayfalara eklenir
 CONFIG_FILE = BASE / "settings.ini"  # yoksa ilk acilista olusturulur
-CONFIG_TEMPLATE = """; Super VCD 300 ayarlari
+CONFIG_TEMPLATE = """; Super Game VCD 300 ayarlari
 ; Degistirince launcher'i yeniden ac ya da menude F5'e bas.
 
 [ayarlar]
@@ -425,6 +432,62 @@ def force_foreground(root):
         user32.AttachThreadInput(ours, active, False)
 
 
+def load_about(folder):
+    """About sayfasinin gorsellerini hazirlar. Eksik ya da bozuksa None."""
+    try:
+        background = Image.open(folder / "background.jpg").convert("RGB")
+        disc = Image.open(folder / "disc.png").convert("RGBA")
+        label = Image.open(folder / "d4.png").convert("RGBA")
+    except OSError:
+        return None
+    # saydam yerler koyu renkle doldurulur, donerken kenarda beyaz sacak olmaz
+    filled = Image.new("RGB", disc.size, (30, 30, 34))
+    filled.paste(disc, (0, 0), disc)
+    return background, filled, disc.getchannel("A"), label
+
+
+class About:
+    """Arkada donen disk, ortada sabit D4 yazisi."""
+
+    # verilen gorsellerden olculen degerler (piksel)
+    PIVOT = (1020, 1025)             # disk gorselinde donme merkezi
+    REFERENCE = 2022                 # d4.png'nin cizildigi ornekte disk capi
+    LABEL_BOX = (683, 721, 1376, 1336)  # d4.png'nin dolu kismi
+    LABEL_CENTER = (1037, 1027)      # "D4" yazisinin ortasi
+
+    def __init__(self, assets, size, wide):
+        background, filled, mask, label = assets
+        if not wide:  # 16:9 arkaplanin ortasi 4:3 olarak kirpilir
+            width = round(background.height * W / H)
+            left = (background.width - width) // 2
+            background = background.crop((left, 0, left + width, background.height))
+        self.page = background.resize(size, Image.LANCZOS)
+        diameter = min(size) * DISC_FILL
+        scale = diameter / filled.width
+        disc_size = (max(1, round(filled.width * scale)), max(1, round(filled.height * scale)))
+        self.disc = filled.resize(disc_size, Image.LANCZOS)
+        self.mask = mask.resize(disc_size, Image.LANCZOS)
+        self.pivot = (self.PIVOT[0] * scale, self.PIVOT[1] * scale)
+        self.origin = ((size[0] - disc_size[0]) // 2, (size[1] - disc_size[1]) // 2)
+        x, y = self.origin
+        self.under = self.page.crop((x, y, x + disc_size[0], y + disc_size[1]))
+        label_scale = diameter / self.REFERENCE
+        left, top, right, bottom = self.LABEL_BOX
+        self.label = label.crop(self.LABEL_BOX).resize(
+            (max(1, round((right - left) * label_scale)),
+             max(1, round((bottom - top) * label_scale))), Image.LANCZOS)
+        self.label_pos = (round(self.pivot[0] - (self.LABEL_CENTER[0] - left) * label_scale),
+                          round(self.pivot[1] - (self.LABEL_CENTER[1] - top) * label_scale))
+
+    def frame(self, angle):
+        """Diskin bulundugu karenin verilen acidaki hali (saat yonunde)."""
+        turned = self.disc.rotate(-angle, Image.BILINEAR, center=self.pivot)
+        image = self.under.copy()
+        image.paste(turned, (0, 0), self.mask)
+        image.paste(self.label, self.label_pos, self.label)
+        return image
+
+
 class Launcher:
     def __init__(self, root):
         self.root = root
@@ -442,11 +505,19 @@ class Launcher:
         self.source = None  # gecis sirasinda ustten inen yeni sayfa (Tk resmi)
         self.edge = 0  # yeni sayfanin indigi satir
         self.job = None
+        self.about_assets = None  # ilk F10'da yuklenir
+        self.about = None  # about sayfasi acikken About nesnesi
+        self.about_open = False
+        self.spin_job = None
         self.process = None
         self.curtain = None  # oyun acilirken ustte duran siyah perde
         self.cursor_job = None  # imleci gizleyecek zamanlayici
         self.mouse_pos = root.winfo_pointerxy()  # gercek hareket fark edilsin diye
-        root.title("Super VCD 300")
+        root.title(APP_NAME)
+        try:
+            root.iconbitmap(default=str(ICON))
+        except tk.TclError:
+            pass  # ikon bulunamazsa varsayilan kalir
         root.geometry(f"{W}x{H}")  # pencereli moda donunce bu boyut
         root.minsize(W // 2, H // 2)
         self.fullscreen = True
@@ -545,6 +616,9 @@ class Launcher:
             scale = min(width / W, height / H)
             size = (max(1, round(W * scale)), max(1, round(H * scale)))
         self.center = (width // 2, height // 2)
+        if self.about_open:
+            self.draw_about(size)
+            return
         if not self.ready or self.process:  # acilista ve oyun acikken bos ekran
             self.old = self.source = None
             self.show_frame(Image.new("RGB", size, BLANK))
@@ -597,6 +671,41 @@ class Launcher:
             self.edge = edge
         self.job = self.root.after(8, self.animate)
 
+    def toggle_about(self):
+        if not self.about_open:
+            if self.about_assets is None:
+                self.about_assets = load_about(ABOUT)
+            if self.about_assets is None:
+                return  # gorseller yoksa sayfa acilmaz
+        self.about_open = not self.about_open
+        if self.job:
+            self.root.after_cancel(self.job)
+            self.job = None
+        self.old = self.source = None  # yarim kalan sayfa gecisi biter
+        self.stop_spin()
+        self.about = None
+
+    def draw_about(self, size):
+        self.stop_spin()
+        self.about = About(self.about_assets, size, self.wide)
+        self.show_frame(self.about.page)
+        x = self.center[0] - size[0] // 2 + self.about.origin[0]
+        y = self.center[1] - size[1] // 2 + self.about.origin[1]
+        self.disc_photo = ImageTk.PhotoImage(self.about.under)
+        self.canvas.create_image(x, y, image=self.disc_photo, anchor="nw")
+        self.spin()
+
+    def spin(self):
+        started = time.monotonic()
+        self.disc_photo.paste(self.about.frame(started * SPIN_DEGREES % 360))
+        spent = int((time.monotonic() - started) * 1000)
+        self.spin_job = self.root.after(max(1, 16 - spent), self.spin)
+
+    def stop_spin(self):
+        if self.spin_job:
+            self.root.after_cancel(self.spin_job)
+            self.spin_job = None
+
     def show_frame(self, image):
         self.frame = image
         self.photo = ImageTk.PhotoImage(image)  # referans tutulmazsa resim kaybolur
@@ -607,6 +716,12 @@ class Launcher:
         if self.process:  # oyun acikken menu tus dinlemez
             return
         key = event.keysym
+        if key == "F10" or (self.about_open and key == "Escape"):
+            self.toggle_about()
+            self.draw()
+            return "break"  # Windows'un F10 menu davranisi devreye girmesin
+        if self.about_open and key != "F11":
+            return
         self.controls.refresh()
         action = self.controls.action(key)
         steps = {"Up": -1, "Down": 1}
