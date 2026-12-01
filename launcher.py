@@ -57,6 +57,12 @@ CURTAIN_SECONDS = 4.0  # oyun penceresi algilanamazsa perde en gec bu surede kal
 RETURN_SECONDS = 0.3   # oyundan donerken menu hazirlanana kadar perdenin bekleme suresi
 CLOSE_SECONDS = 2.0    # emulator kapanmazsa (soru penceresi vb.) cikis perdesi bu surede kalkar
 CURSOR_HIDE_SECONDS = 2.0  # menude mouse bu kadar durursa imlec gizlenir
+TEXT_COLOR = "#111111"
+SELECT_COLOR = "#c00000"   # secili oyunun rengi
+FADE_SECONDS = 0.25        # rengin belirme / sonme suresi
+HOLD_SECONDS = 1.0         # secim rengi sonmeye baslamadan once bekleme
+ROW_TOP, ROW_HEIGHT = 133, 26  # listedeki ilk satirin ortasi ve satir araligi
+WHEEL_NOTCH = 120          # Windows'ta tekerlegin bir tik degeri
 # Menu tuslari Mesen'in ayar dosyasindan (NES, 1. oyuncu) okunur; Mesen'de degisince burada da degisir
 SETTINGS = EMULATOR.with_name("settings.json")
 # Bu pad dugmelerinden herhangi biri menuden oyunu baslatir (istemediklerini listeden sil)
@@ -589,6 +595,19 @@ class Launcher:
         self.curtain = None  # oyun acilirken ustte duran siyah perde
         self.cursor_job = None  # imleci gizleyecek zamanlayici
         self.mouse_pos = root.winfo_pointerxy()  # gercek hareket fark edilsin diye
+        self.pointer = None  # imlecin canvas uzerindeki yeri
+        self.mouse_active = False  # son kullanilan mouse mu (klavye degil)
+        self.wheel = 0  # birikmis tekerlek hareketi
+        self.rows = {}  # ekrandaki oyunlarin yazi kutulari (640x480'e gore)
+        self.lit = None  # sayfanin butun yazilari secim renginde hali
+        self.level = 0.0  # secim renginin gorunurlugu, 0..1
+        self.hover = False  # mouse secili oyunun uzerinde
+        self.hold_until = 0.0
+        self.glow_time = 0.0
+        self.glow_job = None
+        self.glow_item = None
+        self.painted = None  # son cizilen (oyun sirasi, renk seviyesi)
+        self.flash_pending = True  # sayfa ekrana gelince secim yansin
         root.title(APP_NAME)
         try:
             root.iconbitmap(default=str(ICON))
@@ -605,6 +624,8 @@ class Launcher:
         root.bind("<Key>", self.on_key)
         root.bind("<Motion>", self.on_motion)
         root.bind("<ButtonPress>", self.on_motion)
+        root.bind("<MouseWheel>", self.on_wheel)
+        self.canvas.bind("<Leave>", self.on_leave)
         self.hide_cursor()  # menu acilirken imlec gizli baslar
         root.focus_force()
         self.draw()
@@ -621,7 +642,7 @@ class Launcher:
         self.canvas.config(cursor="none")
 
     def on_motion(self, event):
-        """Mouse oynayinca imlec gelir, CURSOR_HIDE_SECONDS durursa tekrar gizlenir."""
+        """Mouse oynayinca imlec gelir ve altindaki oyun secilir; sol tik oyunu acar."""
         pos = (event.x_root, event.y_root)
         if pos == self.mouse_pos and event.type != tk.EventType.ButtonPress:
             return  # gercek hareket yok (pencere olaylari sahte Motion uretebilir)
@@ -630,6 +651,136 @@ class Launcher:
         if self.cursor_job:
             self.root.after_cancel(self.cursor_job)
         self.cursor_job = self.root.after(int(CURSOR_HIDE_SECONDS * 1000), self.hide_cursor)
+        self.pointer = (event.x, event.y)
+        self.mouse_active = True
+        target = self.point_at()
+        if event.type == tk.EventType.ButtonPress and event.num == 1 and target is not None:
+            self.play()
+
+    def game_under(self, pointer):
+        """Imlecin altindaki oyunun sirasi; yoksa None."""
+        if pointer is None or not self.rows:
+            return None
+        width, height = self.target.size
+        x = (pointer[0] - (self.center[0] - width // 2)) * W / width
+        y = (pointer[1] - (self.center[1] - height // 2)) * H / height
+        return next((index for index, (left, top, right, bottom) in self.rows.items()
+                     if left <= x < right and top <= y < bottom), None)
+
+    def menu_idle(self):
+        """Menu ekranda duruyor mu (gecis, oyun ve about sayfasi yok)."""
+        return self.ready and not (self.process or self.about_open or self.old is not None)
+
+    def point_at(self):
+        """Mouse'un altindaki oyunu secer. Sadece o oyun renkli kalir."""
+        if not self.menu_idle():
+            return None
+        target = self.game_under(self.pointer)
+        if target is None:
+            self.release_hover()
+            return None
+        if target != self.index:  # onceki oyun aninda soner, yenisi sifirdan belirir
+            self.index = target
+            self.level = 0.0
+            self.hover = False  # asagida yeni oyun icin yeniden baslar
+        if not self.hover:
+            self.hover = True
+            self.start_glow()
+        return target
+
+    def release_hover(self):
+        """Mouse oyundan ayrildi: HOLD_SECONDS sonra rengi sonmeye baslar."""
+        if self.hover:
+            self.hover = False
+            self.hold_until = time.monotonic() + HOLD_SECONDS
+            self.start_glow()
+
+    def on_leave(self, event):
+        self.pointer = None
+        self.release_hover()
+
+    def on_wheel(self, event):
+        """Tekerlek yukari: sonraki sayfa, asagi: onceki sayfa."""
+        if self.process or self.about_open or not self.ready or not self.games:
+            return
+        if self.wheel * event.delta < 0:
+            self.wheel = 0  # yon degisti
+        self.wheel += event.delta
+        notches = int(self.wheel / WHEEL_NOTCH)
+        if not notches:
+            return  # dokunmatik yuzeyler kucuk adimlarla yollar
+        self.wheel -= notches * WHEEL_NOTCH
+        self.pointer = (event.x, event.y)
+        self.mouse_active = True
+        before = self.index // PER_PAGE
+        for _ in range(abs(notches)):
+            self.index = jump_page(self.games, self.index, 1 if notches > 0 else -1)
+        if self.index // PER_PAGE != before:
+            self.draw()
+
+    # --- secim rengi ---
+    def flash(self):
+        """Secili oyunu renklendirir; HOLD_SECONDS sonra soner."""
+        self.hover = False
+        self.hold_until = time.monotonic() + FADE_SECONDS + HOLD_SECONDS
+        self.start_glow()
+
+    def select(self, index):
+        """Klavyeyle ayni sayfa icinde secim: sayfayi yeniden cizmeden renk degisir."""
+        if index != self.index:
+            self.index = index
+            self.level = 0.0
+        if self.old is None:
+            self.flash()
+        else:
+            self.flash_pending = True
+
+    def start_glow(self):
+        self.stop_glow()
+        self.glow_time = time.monotonic()
+        self.glow()
+
+    def stop_glow(self):
+        if self.glow_job:
+            self.root.after_cancel(self.glow_job)
+            self.glow_job = None
+
+    def glow(self):
+        self.glow_job = None
+        now = time.monotonic()
+        step = (now - self.glow_time) / FADE_SECONDS
+        self.glow_time = now
+        on = self.hover or now < self.hold_until
+        self.level = min(1.0, self.level + step) if on else max(0.0, self.level - step)
+        self.paint_glow()
+        finished = (self.hover and self.level >= 1) or (not on and self.level <= 0)
+        if not finished:
+            self.glow_job = self.root.after(16, self.glow)
+
+    def paint_glow(self):
+        """Sadece secili satirin kucuk parcasini gunceller, tam ekranda da hizlidir."""
+        box = self.rows.get(self.index)
+        if box is None or self.level <= 0:
+            if self.glow_item:
+                self.canvas.delete(self.glow_item)
+                self.glow_item = None
+            self.painted = None
+            return
+        if self.painted == (self.index, self.level):
+            return  # renk ayni, tekrar cizmeye gerek yok
+        self.painted = (self.index, self.level)
+        width, height = self.target.size
+        area = (int(box[0] * width / W), int(box[1] * height / H),
+                math.ceil(box[2] * width / W), math.ceil(box[3] * height / H))
+        patch = Image.blend(self.target.crop(area), self.lit.crop(area), self.level)
+        self.glow_photo = ImageTk.PhotoImage(patch)
+        x = self.center[0] - width // 2 + area[0]
+        y = self.center[1] - height // 2 + area[1]
+        if self.glow_item:
+            self.canvas.coords(self.glow_item, x, y)
+            self.canvas.itemconfig(self.glow_item, image=self.glow_photo)
+        else:
+            self.glow_item = self.canvas.create_image(x, y, image=self.glow_photo, anchor="nw")
 
     def center_window(self):
         """Pencereyi ekranin tam ortasina koyar."""
@@ -651,15 +802,17 @@ class Launcher:
             self.cache = (number, size, self.backgrounds[number].resize(size, Image.LANCZOS))
         return self.cache[2].copy()
 
-    def render(self, page, size):
-        """Bir sayfayi arkaplani ve yazilariyla tek resim yapar."""
+    def render(self, page, size, color=TEXT_COLOR):
+        """Bir sayfayi arkaplani ve yazilariyla tek resim yapar; color oyun adlarinin rengi."""
         image = self.background(page, size)
         pen = ImageDraw.Draw(image)
         scale = size[0] / W
+        self.rows = {}
 
-        def text(x, y, value, pixels, color="#111111", kind="title"):
+        def text(x, y, value, pixels, fill=TEXT_COLOR, kind="title"):
             font = load_font(kind, max(1, round(pixels * scale)))
-            pen.text((x * scale, y * scale), value, fill=color, font=font, anchor="lm")
+            pen.text((x * scale, y * scale), value, fill=fill, font=font, anchor="lm")
+            return pen.textlength(value, font=font) / scale
 
         text(56, 89, "GAME MENU", 29)
         if not any(game is not None for game in self.games):
@@ -672,15 +825,19 @@ class Launcher:
             name = title(game, number)
             if len(name) > 24:
                 name = name[:23] + "…"
-            y = 133 + row * 26
-            color = "#111111"
-            if number - 1 == self.index:
-                color = "#c00000"
-                pen.polygon([(x * scale, py * scale) for x, py in
-                             ((66, y - 6), (77, y), (66, y + 6))], fill=color)
-            text(84, y, f"{row + 1}.{name}", 22, color, "list")
+            y = ROW_TOP + row * ROW_HEIGHT
+            length = text(84, y, f"{row + 1}.{name}", 22, color, "list")
+            half = ROW_HEIGHT / 2
+            self.rows[number - 1] = (81, y - half, 87 + length, y + half)
         text(60, 411, f"PAGE {page + 1}", 22)
         return image
+
+    def page_image(self, page, size, color):
+        # sayfa hep 4:3 cizilir, esnek modda istenen boyuta stretch edilir
+        wide_side = max(size[0], round(size[1] * W / H))
+        drawn = (wide_side, max(1, round(wide_side * H / W)))
+        image = self.render(page, drawn, color)
+        return image if drawn == size else image.resize(size, Image.BICUBIC)
 
     def draw(self):
         width, height = self.canvas.winfo_width(), self.canvas.winfo_height()
@@ -694,6 +851,11 @@ class Launcher:
         self.center = (width // 2, height // 2)
         if not self.ready or self.process:  # acilista ve oyun acikken bos ekran
             self.old = self.source = None
+            self.stop_glow()
+            self.rows = {}
+            self.level = 0.0
+            self.hover = False
+            self.flash_pending = True
             self.show_frame(Image.new("RGB", size, BLANK))
             return
         page = "about" if self.about_open else self.index // PER_PAGE
@@ -705,18 +867,18 @@ class Launcher:
             if self.about is None or self.about_key != key:
                 self.about = About(self.about_assets, size, self.wide)
                 self.about_key = key
+            self.rows = {}
             self.target = self.about.still(self.angle)
         else:
-            # sayfa hep 4:3 cizilir, esnek modda istenen boyuta stretch edilir
-            wide_side = max(size[0], round(size[1] * W / H))
-            drawn = (wide_side, max(1, round(wide_side * H / W)))
-            self.target = self.render(page, drawn)
-            if drawn != size:
-                self.target = self.target.resize(size, Image.BICUBIC)
+            self.target = self.page_image(page, size, TEXT_COLOR)
+            self.lit = self.page_image(page, size, SELECT_COLOR)
         if new_page:  # acilista ve sayfa degisince gecis baslar
             self.page = page
             self.old = self.frame or Image.new("RGB", size, BLANK)
             self.started = None  # resimler hazir olunca saat baslar
+            self.level = 0.0
+            self.hover = False  # yeni sayfada mouse'un altindaki oyun gecis bitince secilir
+            self.flash_pending = True
         self.source = None
         self.animate()
 
@@ -726,6 +888,7 @@ class Launcher:
             self.root.after_cancel(self.job)
             self.job = None
         self.stop_spin()
+        self.stop_glow()
         if self.old is None:
             self.finish()
             return
@@ -753,10 +916,18 @@ class Launcher:
         self.job = self.root.after(8, self.animate)
 
     def finish(self):
-        """Gecis bitti: sayfayi goster, about sayfasiysa diski dondurmeye basla."""
+        """Gecis bitti: sayfayi goster; about sayfasinda diski dondur, menude secimi yak."""
         self.show_frame(self.target)
         if self.about_open:
             self.start_spin()
+            return
+        if self.flash_pending:
+            self.flash_pending = False
+            # mouse kullaniliyorsa ve bir oyunun uzerinde duruyorsa o secilir
+            if not (self.mouse_active and self.point_at() is not None):
+                self.flash()
+        else:  # boyut degisti vb.: renk kaldigi yerden devam eder
+            self.start_glow()
 
     def toggle_about(self):
         if not self.about_open:
@@ -797,6 +968,8 @@ class Launcher:
         self.frame = image
         self.photo = ImageTk.PhotoImage(image)  # referans tutulmazsa resim kaybolur
         self.canvas.delete("all")
+        self.glow_item = None
+        self.painted = None
         self.canvas.create_image(*self.center, image=self.photo, anchor="center")
 
     def on_key(self, event):
@@ -811,20 +984,23 @@ class Launcher:
             return
         self.controls.refresh()
         action = self.controls.action(key)
+        self.mouse_active = False
         steps = {"Up": -1, "Down": 1}
         pages = {"Left": -1, "Right": 1}
+        target = None
         if action in steps:
-            self.index = step_game(self.games, self.index, steps[action])
+            target = step_game(self.games, self.index, steps[action])
         elif action in pages:  # sayfa degisince hep ilk oyun secilir
-            self.index = jump_page(self.games, self.index, pages[action])
+            target = jump_page(self.games, self.index, pages[action])
         elif action == "launch":
             self.play()
+            return
         elif event.char and event.char in "0123456789":
             # 1-9 o sayfadaki oyunu secer, 0 onuncu oyun
             row = (int(event.char) - 1) % PER_PAGE
-            target = self.index // PER_PAGE * PER_PAGE + row
-            if target < len(self.games) and self.games[target] is not None:
-                self.index = target
+            wanted = self.index // PER_PAGE * PER_PAGE + row
+            if wanted < len(self.games) and self.games[wanted] is not None:
+                target = wanted
         elif key == "F11":
             self.fullscreen = not self.fullscreen
             self.root.attributes("-fullscreen", self.fullscreen)
@@ -833,9 +1009,16 @@ class Launcher:
         elif key == "F5":
             self.load_config()
             self.index = first_game(self.games)
+            self.level = 0.0
+            self.flash_pending = True
         elif key == "Escape":
             self.root.destroy()
             return
+        if target is not None:
+            if self.ready and target // PER_PAGE == self.index // PER_PAGE:
+                self.select(target)
+                return
+            self.index = target
         self.draw()
 
     def play(self):
@@ -943,6 +1126,7 @@ class Launcher:
 
     def show(self):
         self.controls.refresh()
+        self.mouse_active = False
         self.mouse_pos = self.root.winfo_pointerxy()
         self.hide_cursor()  # menuye donunce de mouse oynamadikca gizli
         self.root.deiconify()  # oyun sirasinda simge durumuna alindiysa geri getirir
