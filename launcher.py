@@ -60,7 +60,8 @@ CURSOR_HIDE_SECONDS = 2.0  # menude mouse bu kadar durursa imlec gizlenir
 TEXT_COLOR = "#111111"
 SELECT_COLOR = "#c00000"   # secili oyunun rengi
 FADE_SECONDS = 0.25        # rengin sonme suresi (belirme aninda olur)
-HOLD_SECONDS = 3.0         # renk sonmeye baslamadan once bekleme (mouse ayrildiktan / secimden sonra)
+HOLD_MOUSE = 2.0           # mouse ile secilen satir bu kadar sonra sonmeye baslar
+HOLD_KEY = 1.5             # klavye ile secilen satir bu kadar sonra sonmeye baslar
 ROW_TOP, ROW_HEIGHT = 133, 26  # listedeki ilk satirin ortasi ve satir araligi
 WHEEL_NOTCH = 120          # Windows'ta tekerlegin bir tik degeri
 # Menu tuslari Mesen'in ayar dosyasindan (NES, 1. oyuncu) okunur; Mesen'de degisince burada da degisir
@@ -684,15 +685,15 @@ class Launcher:
             self.release()  # onceki oyun kendi suresiyle soner, digerleri etkilenmez
             self.hover_row = target
             self.index = target
-            self.light(target, time.monotonic() + HOLD_SECONDS)
+            self.light(target, time.monotonic() + HOLD_MOUSE)
         return target
 
     def release(self):
-        """Mouse'un tuttugu oyunu serbest birakir: HOLD_SECONDS sonra sonmeye baslar."""
+        """Mouse'un tuttugu oyunu serbest birakir: HOLD_MOUSE sonra sonmeye baslar."""
         if self.hover_row is not None:
             row = self.hover_row  # sure hover basladigi andan sayilir, ayrilinca uzamaz
             if row in self.levels:
-                self.lit_until[row] = min(self.lit_until.get(row, math.inf), time.monotonic() + HOLD_SECONDS)
+                self.lit_until[row] = min(self.lit_until.get(row, math.inf), time.monotonic() + HOLD_MOUSE)
             self.hover_row = None
 
     def release_hover(self):
@@ -735,9 +736,9 @@ class Launcher:
         self.start_glow()
 
     def flash(self):
-        """Klavyeyle secilen oyun renklenir; HOLD_SECONDS sonra soner."""
+        """Klavyeyle secilen oyun renklenir; HOLD_KEY sonra soner."""
         self.release()  # mouse'un tuttugu oyun varsa o da normal suresine doner
-        self.light(self.index, time.monotonic() + HOLD_SECONDS)
+        self.light(self.index, time.monotonic() + HOLD_KEY)
 
     def select(self, index):
         """Klavyeyle ayni sayfa icinde secim: sayfayi yeniden cizmeden renk degisir."""
