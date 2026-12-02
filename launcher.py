@@ -903,7 +903,7 @@ class Launcher:
 
         text(56, 89, "GAME MENU", 29)
         if not any(game is not None for game in self.games):
-            text(85, 145, "'No .nes games found on Roms folder.", 18)
+            text(85, 145, "No .nes games found on 'Roms' folder.", 18)
         start = page * PER_PAGE
         for row, game in enumerate(self.games[start:start + PER_PAGE]):
             if game is None:  # listede var ama Roms'ta olmayan oyunun yeri bos kalir
