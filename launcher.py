@@ -60,7 +60,7 @@ CURSOR_HIDE_SECONDS = 2.0  # menude mouse bu kadar durursa imlec gizlenir
 TEXT_COLOR = "#111111"
 SELECT_COLOR = "#c00000"   # secili oyunun rengi
 FADE_SECONDS = 0.25        # rengin sonme suresi (belirme aninda olur)
-HOLD_SECONDS = 1.0         # renk sonmeye baslamadan once bekleme (mouse ayrildiktan / secimden sonra)
+HOLD_SECONDS = 3.0         # renk sonmeye baslamadan once bekleme (mouse ayrildiktan / secimden sonra)
 ROW_TOP, ROW_HEIGHT = 133, 26  # listedeki ilk satirin ortasi ve satir araligi
 WHEEL_NOTCH = 120          # Windows'ta tekerlegin bir tik degeri
 # Menu tuslari Mesen'in ayar dosyasindan (NES, 1. oyuncu) okunur; Mesen'de degisince burada da degisir
@@ -684,13 +684,15 @@ class Launcher:
             self.release()  # onceki oyun kendi suresiyle soner, digerleri etkilenmez
             self.hover_row = target
             self.index = target
-            self.light(target, math.inf)
+            self.light(target, time.monotonic() + HOLD_SECONDS)
         return target
 
     def release(self):
         """Mouse'un tuttugu oyunu serbest birakir: HOLD_SECONDS sonra sonmeye baslar."""
         if self.hover_row is not None:
-            self.lit_until[self.hover_row] = time.monotonic() + HOLD_SECONDS
+            row = self.hover_row  # sure hover basladigi andan sayilir, ayrilinca uzamaz
+            if row in self.levels:
+                self.lit_until[row] = min(self.lit_until.get(row, math.inf), time.monotonic() + HOLD_SECONDS)
             self.hover_row = None
 
     def release_hover(self):
