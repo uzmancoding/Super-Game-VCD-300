@@ -59,8 +59,8 @@ CLOSE_SECONDS = 2.0    # emulator kapanmazsa (soru penceresi vb.) cikis perdesi 
 CURSOR_HIDE_SECONDS = 2.0  # menude mouse bu kadar durursa imlec gizlenir
 TEXT_COLOR = "#111111"
 SELECT_COLOR = "#c00000"   # secili oyunun rengi
-FADE_SECONDS = 0.25        # rengin belirme / sonme suresi
-HOLD_SECONDS = 1.0         # secim rengi sonmeye baslamadan once bekleme
+FADE_SECONDS = 0.25        # rengin sonme suresi (belirme aninda olur)
+HOLD_SECONDS = 1.0         # renk sonmeye baslamadan once bekleme (mouse ayrildiktan / secimden sonra)
 ROW_TOP, ROW_HEIGHT = 133, 26  # listedeki ilk satirin ortasi ve satir araligi
 WHEEL_NOTCH = 120          # Windows'ta tekerlegin bir tik degeri
 # Menu tuslari Mesen'in ayar dosyasindan (NES, 1. oyuncu) okunur; Mesen'de degisince burada da degisir
@@ -600,13 +600,14 @@ class Launcher:
         self.wheel = 0  # birikmis tekerlek hareketi
         self.rows = {}  # ekrandaki oyunlarin yazi kutulari (640x480'e gore)
         self.lit = None  # sayfanin butun yazilari secim renginde hali
-        self.level = 0.0  # secim renginin gorunurlugu, 0..1
-        self.hover = False  # mouse secili oyunun uzerinde
-        self.hold_until = 0.0
+        self.levels = {}  # oyun sirasi -> renk gorunurlugu (0..1), sonmekte olanlar dahil
+        self.lit_until = {}  # oyun sirasi -> rengin sabit kalacagi an (mouse uzerindeyse sonsuz)
+        self.hover_row = None  # mouse'un uzerinde durdugu oyun
         self.glow_time = 0.0
         self.glow_job = None
-        self.glow_item = None
-        self.painted = None  # son cizilen (oyun sirasi, renk seviyesi)
+        self.glow_items = {}  # oyun sirasi -> canvas ogesi
+        self.glow_photos = {}  # resimler silinmesin diye tutulur
+        self.painted = {}  # oyun sirasi -> son cizilen seviye
         self.flash_pending = True  # sayfa ekrana gelince secim yansin
         root.title(APP_NAME)
         try:
@@ -672,27 +673,29 @@ class Launcher:
         return self.ready and not (self.process or self.about_open or self.old is not None)
 
     def point_at(self):
-        """Mouse'un altindaki oyunu secer. Sadece o oyun renkli kalir."""
+        """Mouse'un altindaki oyunu secer, rengi aninda degisir ve mouse ustundeyken sabit kalir."""
         if not self.menu_idle():
             return None
         target = self.game_under(self.pointer)
         if target is None:
             self.release_hover()
             return None
-        if target != self.index:  # onceki oyun aninda soner, yenisi sifirdan belirir
+        if target != self.hover_row:
+            self.release()  # onceki oyun kendi suresiyle soner, digerleri etkilenmez
+            self.hover_row = target
             self.index = target
-            self.level = 0.0
-            self.hover = False  # asagida yeni oyun icin yeniden baslar
-        if not self.hover:
-            self.hover = True
-            self.start_glow()
+            self.light(target, math.inf)
         return target
 
+    def release(self):
+        """Mouse'un tuttugu oyunu serbest birakir: HOLD_SECONDS sonra sonmeye baslar."""
+        if self.hover_row is not None:
+            self.lit_until[self.hover_row] = time.monotonic() + HOLD_SECONDS
+            self.hover_row = None
+
     def release_hover(self):
-        """Mouse oyundan ayrildi: HOLD_SECONDS sonra rengi sonmeye baslar."""
-        if self.hover:
-            self.hover = False
-            self.hold_until = time.monotonic() + HOLD_SECONDS
+        if self.hover_row is not None:
+            self.release()
             self.start_glow()
 
     def on_leave(self, event):
@@ -718,22 +721,35 @@ class Launcher:
         if self.index // PER_PAGE != before:
             self.draw()
 
-    # --- secim rengi ---
-    def flash(self):
-        """Secili oyunu renklendirir; HOLD_SECONDS sonra soner."""
-        self.hover = False
-        self.hold_until = time.monotonic() + FADE_SECONDS + HOLD_SECONDS
+    # --- secim rengi: her oyunun kendi zamanlayicisi var ---
+    def light(self, index, until):
+        """Oyunu aninda renklendirir; `until` ani gecince sonmeye baslar."""
+        self.levels[index] = 1.0
+        self.lit_until[index] = until
         self.start_glow()
+
+    def flash(self):
+        """Klavyeyle secilen oyun renklenir; HOLD_SECONDS sonra soner."""
+        self.release()  # mouse'un tuttugu oyun varsa o da normal suresine doner
+        self.light(self.index, time.monotonic() + HOLD_SECONDS)
 
     def select(self, index):
         """Klavyeyle ayni sayfa icinde secim: sayfayi yeniden cizmeden renk degisir."""
-        if index != self.index:
-            self.index = index
-            self.level = 0.0
+        self.index = index
         if self.old is None:
             self.flash()
         else:
             self.flash_pending = True
+
+    def reset_glow(self):
+        """Butun renkleri siler (sayfa degisti, oyun acildi vb.)."""
+        self.stop_glow()
+        self.levels = {}
+        self.lit_until = {}
+        self.hover_row = None
+        self.glow_items = {}
+        self.glow_photos = {}
+        self.painted = {}
 
     def start_glow(self):
         self.stop_glow()
@@ -750,37 +766,51 @@ class Launcher:
         now = time.monotonic()
         step = (now - self.glow_time) / FADE_SECONDS
         self.glow_time = now
-        on = self.hover or now < self.hold_until
-        self.level = min(1.0, self.level + step) if on else max(0.0, self.level - step)
-        self.paint_glow()
-        finished = (self.hover and self.level >= 1) or (not on and self.level <= 0)
-        if not finished:
+        ticking = False  # sabit bekleyen (sonsuz) oyunlar icin zamanlayici gerekmez
+        for index in list(self.levels):
+            until = self.lit_until.get(index, 0.0)
+            if now < until:
+                self.levels[index] = 1.0
+                ticking = ticking or until != math.inf
+            else:
+                level = self.levels[index] - step
+                if level > 0:
+                    self.levels[index] = level
+                    ticking = True
+                else:
+                    del self.levels[index]
+                    self.lit_until.pop(index, None)
+            self.paint_glow(index)
+        if ticking:
             self.glow_job = self.root.after(16, self.glow)
 
-    def paint_glow(self):
-        """Sadece secili satirin kucuk parcasini gunceller, tam ekranda da hizlidir."""
-        box = self.rows.get(self.index)
-        if box is None or self.level <= 0:
-            if self.glow_item:
-                self.canvas.delete(self.glow_item)
-                self.glow_item = None
-            self.painted = None
+    def paint_glow(self, index):
+        """Sadece o satirin kucuk parcasini gunceller, tam ekranda da hizlidir."""
+        level = self.levels.get(index, 0.0)
+        box = self.rows.get(index)
+        if box is None or level <= 0:
+            item = self.glow_items.pop(index, None)
+            if item:
+                self.canvas.delete(item)
+            self.glow_photos.pop(index, None)
+            self.painted.pop(index, None)
             return
-        if self.painted == (self.index, self.level):
+        if self.painted.get(index) == level:
             return  # renk ayni, tekrar cizmeye gerek yok
-        self.painted = (self.index, self.level)
+        self.painted[index] = level
         width, height = self.target.size
         area = (int(box[0] * width / W), int(box[1] * height / H),
                 math.ceil(box[2] * width / W), math.ceil(box[3] * height / H))
-        patch = Image.blend(self.target.crop(area), self.lit.crop(area), self.level)
-        self.glow_photo = ImageTk.PhotoImage(patch)
-        x = self.center[0] - width // 2 + area[0]
-        y = self.center[1] - height // 2 + area[1]
-        if self.glow_item:
-            self.canvas.coords(self.glow_item, x, y)
-            self.canvas.itemconfig(self.glow_item, image=self.glow_photo)
+        patch = Image.blend(self.target.crop(area), self.lit.crop(area), level)
+        self.glow_photos[index] = ImageTk.PhotoImage(patch)
+        item = self.glow_items.get(index)
+        if item:
+            self.canvas.itemconfig(item, image=self.glow_photos[index])
         else:
-            self.glow_item = self.canvas.create_image(x, y, image=self.glow_photo, anchor="nw")
+            x = self.center[0] - width // 2 + area[0]
+            y = self.center[1] - height // 2 + area[1]
+            self.glow_items[index] = self.canvas.create_image(
+                x, y, image=self.glow_photos[index], anchor="nw")
 
     def center_window(self):
         """Pencereyi ekranin tam ortasina koyar."""
@@ -851,10 +881,8 @@ class Launcher:
         self.center = (width // 2, height // 2)
         if not self.ready or self.process:  # acilista ve oyun acikken bos ekran
             self.old = self.source = None
-            self.stop_glow()
+            self.reset_glow()
             self.rows = {}
-            self.level = 0.0
-            self.hover = False
             self.flash_pending = True
             self.show_frame(Image.new("RGB", size, BLANK))
             return
@@ -876,8 +904,7 @@ class Launcher:
             self.page = page
             self.old = self.frame or Image.new("RGB", size, BLANK)
             self.started = None  # resimler hazir olunca saat baslar
-            self.level = 0.0
-            self.hover = False  # yeni sayfada mouse'un altindaki oyun gecis bitince secilir
+            self.reset_glow()  # yeni sayfada mouse'un altindaki oyun gecis bitince secilir
             self.flash_pending = True
         self.source = None
         self.animate()
@@ -968,8 +995,9 @@ class Launcher:
         self.frame = image
         self.photo = ImageTk.PhotoImage(image)  # referans tutulmazsa resim kaybolur
         self.canvas.delete("all")
-        self.glow_item = None
-        self.painted = None
+        self.glow_items = {}
+        self.glow_photos = {}
+        self.painted = {}
         self.canvas.create_image(*self.center, image=self.photo, anchor="center")
 
     def on_key(self, event):
@@ -1009,7 +1037,7 @@ class Launcher:
         elif key == "F5":
             self.load_config()
             self.index = first_game(self.games)
-            self.level = 0.0
+            self.reset_glow()
             self.flash_pending = True
         elif key == "Escape":
             self.root.destroy()
