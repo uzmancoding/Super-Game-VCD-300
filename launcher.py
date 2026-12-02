@@ -182,18 +182,67 @@ def load_settings(path):
             "filter": value("filter") in ("on", "true", "1", "yes")}
 
 
+MESEN_FILTER = "NtscBlargg"  # Mesen'in ayar dosyasindaki "NTSC (blargg)" adi
+
+
 def ntsc_filter(image):
-    """NTSC (blargg) gorunumunun yaklasigi: parlaklik hafif yumusar, renk yatayda genis tasar ve kayar."""
+    """NTSC (blargg) gorunumunun yaklasigi: parlaklik hafif yumusar, renk yatayda tasip kayar,
+    renk gecislerinde (kenarlarda) o tipik noktali/kareli parazit olusur."""
     width, height = image.size
+    scale = width / W
     luma, blue, red = image.convert("YCbCr").split()
-    luma = luma.resize((max(1, round(width * 0.8)), height), Image.BILINEAR).resize((width, height), Image.BICUBIC)
-    shift = max(1, round(1.5 * width / W))  # renk parlakliga gore hafif saga kayar (fringing)
 
-    def bleed(channel):
-        channel = channel.resize((max(1, width // 4), height), Image.BILINEAR).resize((width, height), Image.BICUBIC)
-        return ImageChops.offset(channel, shift, 0)
+    def soft(channel, keep):  # yatayda cozunurlugu `keep` oranina dusurup geri buyutur
+        small = channel.resize((max(1, round(width * keep)), height), Image.BILINEAR)
+        return small.resize((width, height), Image.BICUBIC)
 
-    return Image.merge("YCbCr", (luma, bleed(blue), bleed(red))).convert("RGB")
+    shift = max(1, round(1.5 * scale))  # renk parlakliga gore saga kayar (fringing)
+    chroma = 1 / 5  # renk bilgisi parlakligin ~1/5'i kadar keskin
+    blur_blue, blur_red = soft(blue, chroma), soft(red, chroma)
+    # renk kenarlari = parazitin cikacagi yerler
+    edge = ImageChops.add(ImageChops.difference(blue, blur_blue), ImageChops.difference(red, blur_red))
+    edge = edge.point(lambda value: min(255, value * 3))
+    # kareli desen: her satirda faz degisir
+    cell = max(1, round(scale))
+    row = Image.new("L", (width, 1))
+    row.putdata([255 if (x // cell) % 2 else 0 for x in range(width)])
+    flipped = ImageChops.invert(row)
+    pattern = Image.new("L", (width, height))
+    for y in range(height):
+        pattern.paste(flipped if y % 2 else row, (0, y))
+    inverse = ImageChops.invert(pattern)
+    plus = ImageChops.multiply(edge, pattern)
+    minus = ImageChops.multiply(edge, inverse)
+    luma = ImageChops.subtract(ImageChops.add(soft(luma, 0.88), plus.point(lambda v: v // 2)),
+                               minus.point(lambda v: v // 2))
+    blue = ImageChops.offset(blur_blue, shift, 0)
+    red = ImageChops.offset(blur_red, shift, 0)
+    blue = ImageChops.subtract(ImageChops.add(blue, minus.point(lambda v: v // 3)), plus.point(lambda v: v // 3))
+    red = ImageChops.subtract(ImageChops.add(red, plus.point(lambda v: v // 3)), minus.point(lambda v: v // 3))
+    return Image.merge("YCbCr", (luma, blue, red)).convert("RGB")
+
+
+def set_mesen_filter(on):
+    """Mesen'in kendi ayar dosyasindaki video filtresini ac/kapat (komut satiri ayari yetmeyebiliyor)."""
+    home = Path.home()
+    for path in (EMULATOR.parent / "settings.json", home / "Documents" / "Mesen2" / "settings.json",
+                 home / "OneDrive" / "Documents" / "Mesen2" / "settings.json"):
+        try:
+            data = json.loads(path.read_text(encoding="utf-8-sig"))
+            video = next(v for k, v in data.items() if k.lower() == "video" and isinstance(v, dict))
+        except (OSError, ValueError, StopIteration, AttributeError):
+            continue
+        key = next((k for k in video if k.lower() == "videofilter"), "VideoFilter")
+        old = video.get(key)
+        # sayi olarak saklanmissa sayi (0 yok, 1 NTSC blargg), yoksa enum adi yazilir
+        new = (1 if on else 0) if isinstance(old, int) and not isinstance(old, bool) else (MESEN_FILTER if on else "None")
+        if old == new:
+            continue
+        video[key] = new
+        try:
+            path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+        except OSError:
+            pass
 
 
 def load_backgrounds(folder):
@@ -1137,7 +1186,8 @@ class Launcher:
         aspect = "Widescreen" if self.wide and self.fullscreen else "Standard"
         options.append(f"--video.aspectRatio={aspect}")
         # filtre de her seferinde acikca yollanir: Mesen son ayari hatirlar, kapaliysa eski efekt kalmasin
-        options.append(f"--video.videoFilter={'NTSC' if self.ntsc else 'None'}")
+        options.append(f"--video.videoFilter={MESEN_FILTER if self.ntsc else 'None'}")
+        set_mesen_filter(self.ntsc)
         self.cover()
         try:
             self.process = subprocess.Popen(
