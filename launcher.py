@@ -51,6 +51,8 @@ NAME_ALIASES = (
 PER_PAGE = 10
 W, H = 640, 480
 WIPE_SECONDS = 0.7  # sayfa gecis suresi; buyutursen efekt yavaslar
+FADE_PAGE_SECONDS = 0.6  # about sayfasinin kararip belirme suresi
+ABOUT_TITLE = "made by d4"  # about acikken pencere basligi
 BLANK = "black"  # acilistaki bos ekran
 SETTLE_SECONDS = 0.5   # oyun yerine oturduktan sonra perdenin bekleme suresi
 CURTAIN_SECONDS = 4.0  # oyun penceresi algilanamazsa perde en gec bu surede kalkar
@@ -608,6 +610,7 @@ class Launcher:
         self.about_assets = None  # ilk F10'da yuklenir
         self.about = None  # about sayfasi acikken About nesnesi
         self.about_open = False
+        self.fade = False  # su anki gecis kararip belirme mi (degilse serit)
         self.spin_job = None
         self.angle = 0.0  # diskin su anki acisi
         self.process = None
@@ -932,6 +935,7 @@ class Launcher:
             self.target = self.page_image(page, size, TEXT_COLOR)
             self.lit = self.page_image(page, size, SELECT_COLOR)
         if new_page:  # acilista ve sayfa degisince gecis baslar
+            self.fade = "about" in (page, self.page)  # about'a girerken/cikarken kararip belirir
             self.page = page
             self.old = self.frame or Image.new("RGB", size, BLANK)
             self.started = None  # resimler hazir olunca saat baslar
@@ -960,6 +964,10 @@ class Launcher:
             self.old = self.source = None
             self.finish()
             return
+        if self.fade:
+            self.fade_step(max(progress, 0.0))
+            self.job = self.root.after(8, self.animate)
+            return
         edge = round(height * max(progress, 0))
         if self.source is None:  # hazirlik: alttaki ve ustteki resim bir kere olusturulur
             self.show_frame(wipe(self.old, self.target, progress))
@@ -972,6 +980,22 @@ class Launcher:
                               "-from", 0, self.edge, width, edge, "-to", 0, self.edge)
             self.edge = edge
         self.job = self.root.after(8, self.animate)
+
+    def fade_step(self, progress):
+        """Eski sayfa siyaha kararir (ilk yari), sonra yeni sayfa siyahtan belirir (ikinci yari)."""
+        fresh = self.started is None  # ilk karede tuvali temizle (donen disk de gider)
+        if fresh:
+            self.started = time.monotonic()
+        black = Image.new("RGB", self.target.size, "black")
+        if progress < 0.5:
+            image = Image.blend(self.old.convert("RGB"), black, progress * 2)
+        else:
+            image = Image.blend(black, self.target.convert("RGB"), (progress - 0.5) * 2)
+        self.frame = image  # gecis yarida kesilirse buradan devam eder
+        if not fresh and self.photo is not None and (self.photo.width(), self.photo.height()) == image.size:
+            self.photo.paste(image)  # yeni resim olusturmaktan hizlidir
+        else:
+            self.show_frame(image)
 
     def finish(self):
         """Gecis bitti: sayfayi goster; about sayfasinda diski dondur, menude secimi yak."""
@@ -998,6 +1022,7 @@ class Launcher:
             self.frame = self.about.still(self.angle)
         self.stop_spin()
         self.about_open = not self.about_open
+        self.root.title(ABOUT_TITLE if self.about_open else APP_NAME)
 
     def start_spin(self):
         x = self.center[0] - self.target.width // 2 + self.about.origin[0]
