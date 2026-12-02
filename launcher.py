@@ -64,7 +64,7 @@ RETURN_SECONDS = 0.3   # oyundan donerken menu hazirlanana kadar perdenin beklem
 CLOSE_SECONDS = 2.0    # emulator kapanmazsa (soru penceresi vb.) cikis perdesi bu surede kalkar
 CURSOR_HIDE_SECONDS = 2.0  # menude mouse bu kadar durursa imlec gizlenir
 TEXT_COLOR = "#111111"
-SELECT_COLOR = "#c00000"   # secili oyunun yazisi ve yildizi
+SELECT_COLOR = "#c00000"   # secili oyunun yazisi
 FADE_SECONDS = 0.25        # rengin sonme suresi (belirme aninda olur)
 WINDOW_RATIO = 0.76         # pencereli modda pencere yuksekligi / ekran yuksekligi
 HOLD_MOUSE = 2.0           # mouse ile secilen satir bu kadar sonra sonmeye baslar
@@ -236,22 +236,6 @@ def load_font(kind, pixels):
         except OSError:
             pass
     return ImageFont.load_default(pixels)
-
-
-def draw_star(image, cx, cy, radius, color, scale):
-    """Kenarlari yumusak (anti-aliasing) bes kollu yildiz: 4 kat buyuk cizilip kuculur."""
-    grow = 4
-    side = int(radius * scale * 2) + 4
-    mask = Image.new("L", (side * grow, side * grow), 0)
-    middle = side * grow / 2
-    points = []
-    for i in range(10):
-        angle = math.pi * i / 5 - math.pi / 2
-        length = radius * scale * grow * (1 if i % 2 == 0 else 0.45)
-        points.append((middle + length * math.cos(angle), middle + length * math.sin(angle)))
-    ImageDraw.Draw(mask).polygon(points, fill=255)
-    mask = mask.resize((side, side), Image.LANCZOS)
-    image.paste(color, (round(cx * scale - side / 2), round(cy * scale - side / 2)), mask)
 
 
 def wipe(old, new, progress):
@@ -671,7 +655,7 @@ class Launcher:
         self.mouse_active = False  # son kullanilan mouse mu (klavye degil)
         self.wheel = 0  # birikmis tekerlek hareketi
         self.rows = {}  # ekrandaki oyunlarin yazi kutulari (640x480'e gore)
-        self.lit = None  # sayfanin butun kirmizi, yildizli hali (secilen satir buradan gelir)
+        self.lit = None  # sayfanin butun yazilari secim renginde hali
         self.levels = {}  # oyun sirasi -> renk gorunurlugu (0..1), sonmekte olanlar dahil
         self.lit_until = {}  # oyun sirasi -> rengin sabit kalacagi an
         self.hover_row = None  # mouse'un uzerinde durdugu oyun
@@ -906,7 +890,7 @@ class Launcher:
         return self.cache[2].copy()
 
     def render(self, page, size, lit=False):
-        """Bir sayfayi arkaplani ve yazilariyla tek resim yapar; lit: oyun adlari kirmizi, soluna yildiz."""
+        """Bir sayfayi arkaplani ve yazilariyla tek resim yapar; lit: oyun adlari secim renginde."""
         image = self.background(page, size)
         pen = ImageDraw.Draw(image)
         scale = size[0] / W
@@ -930,10 +914,8 @@ class Launcher:
                 name = name[:23] + "…"
             y = ROW_TOP + row * ROW_HEIGHT
             length = text(84, y, f"{row + 1}.{name}", 22, "list", SELECT_COLOR if lit else TEXT_COLOR)
-            if lit:
-                draw_star(image, 71, y, 8, SELECT_COLOR, scale)
             half = ROW_HEIGHT / 2
-            self.rows[number - 1] = (62, y - half, 87 + length, y + half)  # yildiz da tiklanabilir alana dahil
+            self.rows[number - 1] = (81, y - half, 87 + length, y + half)
         text(60, 411, f"PAGE {page + 1}", 22)
         return image
 
@@ -974,7 +956,7 @@ class Launcher:
             self.target = self.about.still(self.angle)
         else:
             self.target = self.page_image(page, size, False)
-            self.lit = self.page_image(page, size, True)  # kirmizi yazili, yildizli hali: secilince bu belirir
+            self.lit = self.page_image(page, size, True)  # yazilarin kirmizi hali: secilince bu belirir
         if new_page:  # acilista ve sayfa degisince gecis baslar
             self.fade = "about" in (page, self.page)  # about'a girerken/cikarken sayfalar birbirine erir
             self.page = page
