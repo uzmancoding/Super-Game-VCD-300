@@ -13,7 +13,7 @@ from functools import lru_cache
 from pathlib import Path
 from tkinter import messagebox
 
-from PIL import Image, ImageDraw, ImageFont, ImageStat, ImageTk
+from PIL import Image, ImageChops, ImageDraw, ImageFont, ImageStat, ImageTk
 
 # exe olarak derlenince roms ve emulator exe'nin yaninda dursun
 BASE = Path(sys.executable if getattr(sys, "frozen", False) else __file__).resolve().parent
@@ -42,6 +42,10 @@ List = default
 ; 4:3  = orijinal goruntu
 ; 16:9 = menu ekrani/pencereyi doldurur; oyunlar tam ekranda 16:9, pencerede 4:3
 AspectRatio = 4:3
+
+; on  = NTSC (blargg) filtresi: launcher menusu ve oyunlar eski TV gibi (renk tasmasi, hafif yumusak) gorunur
+; off = filtre yok, duz goruntu
+Filter = off
 """
 # Listede ayni oyunun farkli yazilmis halleri: rom hangisiyle adlandirilmissa ikisi de onu acar
 NAME_ALIASES = (
@@ -174,7 +178,22 @@ def load_settings(path):
     def value(key):
         return parser.get("ayarlar", key, fallback="").strip().lower()
 
-    return {"custom": value("list") == "custom", "wide": value("aspectratio") == "16:9"}
+    return {"custom": value("list") == "custom", "wide": value("aspectratio") == "16:9",
+            "filter": value("filter") in ("on", "true", "1", "yes")}
+
+
+def ntsc_filter(image):
+    """NTSC (blargg) gorunumunun yaklasigi: parlaklik hafif yumusar, renk yatayda genis tasar ve kayar."""
+    width, height = image.size
+    luma, blue, red = image.convert("YCbCr").split()
+    luma = luma.resize((max(1, round(width * 0.8)), height), Image.BILINEAR).resize((width, height), Image.BICUBIC)
+    shift = max(1, round(1.5 * width / W))  # renk parlakliga gore hafif saga kayar (fringing)
+
+    def bleed(channel):
+        channel = channel.resize((max(1, width // 4), height), Image.BILINEAR).resize((width, height), Image.BICUBIC)
+        return ImageChops.offset(channel, shift, 0)
+
+    return Image.merge("YCbCr", (luma, bleed(blue), bleed(red))).convert("RGB")
 
 
 def load_backgrounds(folder):
@@ -658,6 +677,7 @@ class Launcher:
         """settings.ini'ye gore oyun listesini ve goruntu oranini yukler."""
         settings = load_settings(CONFIG_FILE)
         self.wide = settings["wide"]
+        self.ntsc = settings["filter"]  # NTSC (blargg) filtresi acik mi
         self.games = load_files(ROMS, (".nes",)) if settings["custom"] else load_games(ROMS)
 
     def hide_cursor(self):
@@ -901,6 +921,8 @@ class Launcher:
         wide_side = max(size[0], round(size[1] * W / H))
         drawn = (wide_side, max(1, round(wide_side * H / W)))
         image = self.render(page, drawn, color)
+        if self.ntsc:
+            image = ntsc_filter(image)
         return image if drawn == size else image.resize(size, Image.BICUBIC)
 
     def draw(self):
@@ -1114,6 +1136,8 @@ class Launcher:
         # Mesen bu ayari kaydettigi icin her seferinde acikca yollaniyor
         aspect = "Widescreen" if self.wide and self.fullscreen else "Standard"
         options.append(f"--video.aspectRatio={aspect}")
+        # filtre de her seferinde acikca yollanir: Mesen son ayari hatirlar, kapaliysa eski efekt kalmasin
+        options.append(f"--video.videoFilter={'NTSC' if self.ntsc else 'None'}")
         self.cover()
         try:
             self.process = subprocess.Popen(
