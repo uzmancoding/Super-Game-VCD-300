@@ -51,7 +51,7 @@ NAME_ALIASES = (
 PER_PAGE = 10
 W, H = 640, 480
 WIPE_SECONDS = 0.7  # sayfa gecis suresi; buyutursen efekt yavaslar
-FADE_PAGE_SECONDS = 0.6  # about sayfasinin kararip belirme suresi
+FADE_PAGE_SECONDS = 0.6  # about sayfasinin erime (crossfade) suresi
 ABOUT_TITLE = "made by d4"  # about acikken pencere basligi
 BLANK = "black"  # acilistaki bos ekran
 SETTLE_SECONDS = 0.5   # oyun yerine oturduktan sonra perdenin bekleme suresi
@@ -935,7 +935,7 @@ class Launcher:
             self.target = self.page_image(page, size, TEXT_COLOR)
             self.lit = self.page_image(page, size, SELECT_COLOR)
         if new_page:  # acilista ve sayfa degisince gecis baslar
-            self.fade = "about" in (page, self.page)  # about'a girerken/cikarken kararip belirir
+            self.fade = "about" in (page, self.page)  # about'a girerken/cikarken sayfalar birbirine erir
             self.page = page
             self.old = self.frame or Image.new("RGB", size, BLANK)
             self.started = None  # resimler hazir olunca saat baslar
@@ -959,7 +959,7 @@ class Launcher:
         width, height = self.target.size
         progress = 0.0
         if self.started is not None:
-            progress = (time.monotonic() - self.started) / WIPE_SECONDS
+            progress = (time.monotonic() - self.started) / (FADE_PAGE_SECONDS if self.fade else WIPE_SECONDS)
         if progress >= 1:
             self.old = self.source = None
             self.finish()
@@ -982,15 +982,11 @@ class Launcher:
         self.job = self.root.after(8, self.animate)
 
     def fade_step(self, progress):
-        """Eski sayfa siyaha kararir (ilk yari), sonra yeni sayfa siyahtan belirir (ikinci yari)."""
+        """Eski sayfa silinerek yeni sayfaya dogru erir (siyaha inmeden)."""
         fresh = self.started is None  # ilk karede tuvali temizle (donen disk de gider)
         if fresh:
             self.started = time.monotonic()
-        black = Image.new("RGB", self.target.size, "black")
-        if progress < 0.5:
-            image = Image.blend(self.old.convert("RGB"), black, progress * 2)
-        else:
-            image = Image.blend(black, self.target.convert("RGB"), (progress - 0.5) * 2)
+        image = Image.blend(self.old.convert("RGB"), self.target.convert("RGB"), min(progress, 1.0))
         self.frame = image  # gecis yarida kesilirse buradan devam eder
         if not fresh and self.photo is not None and (self.photo.width(), self.photo.height()) == image.size:
             self.photo.paste(image)  # yeni resim olusturmaktan hizlidir
