@@ -549,6 +549,22 @@ class About:
         return image
 
 
+def set_window_icon(window):
+    """Oyun penceresinin (ve gorev cubugunun) Mesen simgesini launcher ikonuyla degistirir."""
+    if sys.platform != "win32" or not ICON.exists():
+        return
+    import ctypes
+    user32 = ctypes.windll.user32
+    user32.LoadImageW.restype = ctypes.c_void_p
+    user32.SendMessageW.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_size_t, ctypes.c_void_p]
+    # (WM_SETICON turu, sistem olcusu): 0 = kucuk (baslik cubugu), 1 = buyuk (alt+tab, gorev cubugu)
+    for kind, metric in ((0, 49), (1, 11)):
+        size = user32.GetSystemMetrics(metric)
+        icon = user32.LoadImageW(None, str(ICON), 1, size, size, 0x10)  # IMAGE_ICON, dosyadan yukle
+        if icon:
+            user32.SendMessageW(window, 0x0080, kind, icon)
+
+
 def rename_game_window(pid, name):
     """Emulatorun "MesenCE - Oyun" basligini sadece oyun adina cevirir."""
     if sys.platform != "win32":
@@ -566,6 +582,7 @@ def rename_game_window(pid, name):
             user32.GetWindowTextW(window, text, 512)
             if text.value.startswith("Mesen"):  # ayar ve diyalog pencerelerine dokunma
                 user32.SetWindowTextW(window, name)
+                set_window_icon(window)
         return True
 
     user32.EnumWindows(callback_type(visit), 0)
