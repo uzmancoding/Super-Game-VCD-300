@@ -13,6 +13,10 @@ from functools import lru_cache
 from pathlib import Path
 from tkinter import messagebox
 
+try:
+    import numpy as np
+except ImportError:  # numpy yoksa daha basit efekt kullanilir
+    np = None
 from PIL import Image, ImageChops, ImageDraw, ImageFont, ImageStat, ImageTk
 
 # exe olarak derlenince roms ve emulator exe'nin yaninda dursun
@@ -185,8 +189,52 @@ def load_settings(path):
 MESEN_FILTER = "NtscBlargg"  # Mesen'in ayar dosyasindaki "NTSC (blargg)" adi
 
 
+def moving_average(array, length):
+    """Satir boyunca kesirli uzunlukta hareketli ortalama."""
+    n = array.shape[1]
+    total = np.zeros((array.shape[0], n + 1), np.float32)
+    np.cumsum(array, axis=1, out=total[:, 1:], dtype=np.float32)
+    center = np.arange(n, dtype=np.float32) + 0.5
+    low = np.clip(center - length / 2, 0, n)
+    high = np.clip(center + length / 2, 0, n)
+
+    def at(position):
+        index = position.astype(np.int32)
+        part = position - index
+        return total[:, index] * (1 - part) + total[:, np.minimum(index + 1, n)] * part
+
+    return (at(high) - at(low)) / np.maximum(high - low, 1e-6)
+
+
 def ntsc_filter(image):
-    """NTSC (blargg) gorunumunun yaklasigi: parlaklik hafif yumusar, renk yatayda tasip kayar,
+    """NTSC (blargg) taklidi: goruntu NTSC kompozit sinyaline cevrilip geri cozulur.
+    Renk tasmasi, kenarlarda noktali parazit (dot crawl) ve yumusama kendiliginden olusur."""
+    if np is None:
+        return ntsc_filter_basic(image)
+    rgb = np.asarray(image.convert("RGB"), dtype=np.float32) / 255
+    height, width, _ = rgb.shape
+    red, green, blue = rgb[..., 0], rgb[..., 1], rgb[..., 2]
+    luma = 0.299 * red + 0.587 * green + 0.114 * blue
+    i_axis = 0.596 * red - 0.274 * green - 0.322 * blue
+    q_axis = 0.211 * red - 0.523 * green + 0.312 * blue
+    period = 1.5 * width / 256  # renk tasiyicisinin dalga boyu (NES: 1.5 piksel)
+    x = np.arange(width, dtype=np.float32)[None, :]
+    y = np.arange(height, dtype=np.float32)[:, None]
+    phase = 2 * np.pi * x / period + (2 * np.pi / 3) * y  # her satirda faz kayar
+    cos, sin = np.cos(phase), np.sin(phase)
+    signal = luma + i_axis * cos + q_axis * sin  # kompozit sinyal
+    luma = moving_average(signal, period)  # tasiyici suzulur = parlaklik
+    carrier = signal - luma  # geri kalan = renk
+    i_axis = moving_average(carrier * cos * 2, period * 1.6)
+    q_axis = moving_average(carrier * sin * 2, period * 1.6)
+    out = np.stack([luma + 0.956 * i_axis + 0.621 * q_axis,
+                    luma - 0.272 * i_axis - 0.647 * q_axis,
+                    luma - 1.106 * i_axis + 1.703 * q_axis], axis=-1)
+    return Image.fromarray((np.clip(out, 0, 1) * 255 + 0.5).astype(np.uint8))
+
+
+def ntsc_filter_basic(image):
+    """numpy yokken: NTSC (blargg) gorunumunun yaklasigi: parlaklik hafif yumusar, renk yatayda tasip kayar,
     renk gecislerinde (kenarlarda) o tipik noktali/kareli parazit olusur."""
     width, height = image.size
     scale = width / W
@@ -726,6 +774,7 @@ class Launcher:
         """settings.ini'ye gore oyun listesini ve goruntu oranini yukler."""
         settings = load_settings(CONFIG_FILE)
         self.wide = settings["wide"]
+        self.filtered = {}  # filtreli sayfalar
         self.ntsc = settings["filter"]  # NTSC (blargg) filtresi acik mi
         self.games = load_files(ROMS, (".nes",)) if settings["custom"] else load_games(ROMS)
 
@@ -969,10 +1018,19 @@ class Launcher:
         # sayfa hep 4:3 cizilir, esnek modda istenen boyuta stretch edilir
         wide_side = max(size[0], round(size[1] * W / H))
         drawn = (wide_side, max(1, round(wide_side * H / W)))
+        key = (page, drawn, color, size)
+        if key in self.filtered:  # filtre agir, ayni sayfa tekrar hesaplanmasin
+            return self.filtered[key]
         image = self.render(page, drawn, color)
         if self.ntsc:
             image = ntsc_filter(image)
-        return image if drawn == size else image.resize(size, Image.BICUBIC)
+        if drawn != size:
+            image = image.resize(size, Image.BICUBIC)
+        if self.ntsc:
+            if len(self.filtered) >= 6:
+                self.filtered.pop(next(iter(self.filtered)))
+            self.filtered[key] = image
+        return image
 
     def draw(self):
         width, height = self.canvas.winfo_width(), self.canvas.winfo_height()
