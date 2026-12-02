@@ -189,48 +189,182 @@ def load_settings(path):
 MESEN_FILTER = "NtscBlargg"  # Mesen'in ayar dosyasindaki "NTSC (blargg)" adi
 
 
-def moving_average(array, length):
-    """Satir boyunca kesirli uzunlukta hareketli ortalama."""
-    n = array.shape[1]
-    total = np.zeros((array.shape[0], n + 1), np.float32)
-    np.cumsum(array, axis=1, out=total[:, 1:], dtype=np.float32)
-    center = np.arange(n, dtype=np.float32) + 0.5
-    low = np.clip(center - length / 2, 0, n)
-    high = np.clip(center + length / 2, 0, n)
-
-    def at(position):
-        index = position.astype(np.int32)
-        part = position - index
-        return total[:, index] * (1 - part) + total[:, np.minimum(index + 1, n)] * part
-
-    return (at(high) - at(low)) / np.maximum(high - low, 1e-6)
+# --- NTSC (blargg): Shay Green'in nes_ntsc 0.2.2 kutuphanesinin (LGPL) numpy'a cevirisi ---
+NTSC_HALF = 16
+NTSC_SIZE = NTSC_HALF * 2 + 1  # filtre cekirdegi uzunlugu
+NTSC_IN, NTSC_OUT = 8, 7  # 8 sinyal ornegi -> 7 cikis pikseli
+NTSC_BURSTS = NTSC_ALIGNS = 3
+NTSC_KERNEL = 14
+NTSC_COLUMNS = 512  # goruntu yatayda bu kadar sutuna indirilip filtrelenir: 256 = gercek NES (cok bulanik), 512 = yazi okunur
+PI = math.pi
+DECODER = (0.956, 0.621, -0.272, -0.647, -1.105, 1.702)
 
 
-def ntsc_filter(image):
-    """NTSC (blargg) taklidi: goruntu NTSC kompozit sinyaline cevrilip geri cozulur.
-    Renk tasmasi, kenarlarda noktali parazit (dot crawl) ve yumusama kendiliginden olusur."""
-    if np is None:
-        return ntsc_filter_basic(image)
-    rgb = np.asarray(image.convert("RGB"), dtype=np.float32) / 255
-    height, width, _ = rgb.shape
-    red, green, blue = rgb[..., 0], rgb[..., 1], rgb[..., 2]
-    luma = 0.299 * red + 0.587 * green + 0.114 * blue
-    i_axis = 0.596 * red - 0.274 * green - 0.322 * blue
-    q_axis = 0.211 * red - 0.523 * green + 0.312 * blue
-    period = 1.5 * width / 256  # renk tasiyicisinin dalga boyu (NES: 1.5 piksel)
-    x = np.arange(width, dtype=np.float32)[None, :]
-    y = np.arange(height, dtype=np.float32)[:, None]
-    phase = 2 * np.pi * x / period + (2 * np.pi / 3) * y  # her satirda faz kayar
-    cos, sin = np.cos(phase), np.sin(phase)
-    signal = luma + i_axis * cos + q_axis * sin  # kompozit sinyal
-    luma = moving_average(signal, period)  # tasiyici suzulur = parlaklik
-    carrier = signal - luma  # geri kalan = renk
-    i_axis = moving_average(carrier * cos * 2, period * 1.6)
-    q_axis = moving_average(carrier * sin * 2, period * 1.6)
-    out = np.stack([luma + 0.956 * i_axis + 0.621 * q_axis,
-                    luma - 0.272 * i_axis - 0.647 * q_axis,
-                    luma - 1.106 * i_axis + 1.703 * q_axis], axis=-1)
-    return Image.fromarray((np.clip(out, 0, 1) * 255 + 0.5).astype(np.uint8))
+def ntsc_filters():
+    kernels = [0.0] * (NTSC_SIZE * 2)
+    # luma (y): sinc + blackman, sharpness=0, resolution=0
+    rolloff = 1.0
+    maxh = 32.0
+    pow_a_n = rolloff ** maxh
+    to_angle = PI / maxh * 0.20 * (1 * 1 + 1)
+    base = NTSC_SIZE * 3 // 2 - NTSC_HALF
+    kernels[NTSC_SIZE * 3 // 2] = maxh
+    for i in range(NTSC_HALF * 2 + 1):
+        x = i - NTSC_HALF
+        angle = x * to_angle
+        if x or pow_a_n > 1.056 or pow_a_n < 0.981:
+            rc = rolloff * math.cos(angle)
+            num = 1 - rc - pow_a_n * math.cos(maxh * angle) + pow_a_n * rolloff * math.cos((maxh - 1) * angle)
+            den = 1 - rc - rc + rolloff * rolloff
+            kernels[base + i] = num / den - 0.5
+    total = 0.0
+    for i in range(NTSC_HALF * 2 + 1):
+        x = PI * 2 / (NTSC_HALF * 2) * i
+        blackman = 0.42 - 0.5 * math.cos(x) + 0.08 * math.cos(x * 2)
+        kernels[base + i] *= blackman
+        total += kernels[base + i]
+    for i in range(NTSC_HALF * 2 + 1):
+        kernels[base + i] *= 1.0 / total
+    # chroma (iq): gaussian, bleed=0
+    cutoff_factor = -0.03125
+    cutoff = cutoff_factor - 0.65 * cutoff_factor * 0.0
+    for i in range(-NTSC_HALF, NTSC_HALF + 1):
+        kernels[NTSC_SIZE // 2 + i] = math.exp(i * i * cutoff)
+    for ph in range(2):
+        s = sum(kernels[x] for x in range(ph, NTSC_SIZE, 2))
+        for x in range(ph, NTSC_SIZE, 2):
+            kernels[x] *= 1.0 / s
+    # rescale 8 -> 7
+    out, weight = [], 1.0
+    for _ in range(NTSC_OUT):
+        remain = 0.0
+        weight -= 1.0 / NTSC_IN
+        for i in range(NTSC_SIZE * 2):
+            cur = kernels[i]
+            m = cur * weight
+            out.append(m + remain)
+            remain = cur - m
+    return out
+
+
+def ntsc_div(a, b):  # C tamsayi bolmesi (sifira dogru)
+    q = abs(a) // abs(b)
+    return q if (a >= 0) == (b >= 0) else -q
+
+
+def ntsc_pixel_offset(ntsc, scaled):
+    n2 = ntsc - ntsc_div(scaled, NTSC_OUT) * NTSC_IN
+    s2 = (scaled + NTSC_OUT * 10) % NTSC_OUT
+    off = NTSC_SIZE // 2 + n2 + (1 if s2 != 0 else 0) + (NTSC_OUT - s2) % NTSC_OUT + NTSC_SIZE * 2 * s2
+    return off, 1.0 - ((ntsc + 100) & 2)
+
+
+NTSC_PIXELS = [(*ntsc_pixel_offset(-4, -9), (1, 1, .6667, 0)),
+          (*ntsc_pixel_offset(-2, -7), (.3333, 1, 1, .3333)),
+          (*ntsc_pixel_offset(0, -5), (0, .6667, 1, 1))]
+
+
+@lru_cache(maxsize=1)
+def ntsc_tables():
+    """K[burst][align][n] = (3 rgb x 3 yiq) matris; artifacts=fringing=1 (Mesen varsayilani)."""
+    kern = ntsc_filters()
+    artifacts = fringing = 1.0
+    sin60, cos60 = 0.866025, 0.5
+    # decoder: burst basina +120 derece donmus
+    s, c = 0.0, 1.0  # hue = 0
+    to_rgb = []
+    for _ in range(NTSC_BURSTS):
+        row = []
+        for k in range(3):
+            i_, q_ = DECODER[2 * k], DECODER[2 * k + 1]
+            row += [i_ * c - q_ * s, i_ * s + q_ * c]
+        to_rgb.append(row)
+        s, c = s * -0.5 - c * sin60, s * sin60 + c * -0.5  # ROTATE_IQ(s, c, .866025, -.5)
+    K = np.zeros((NTSC_BURSTS, NTSC_ALIGNS, NTSC_KERNEL, 3, 3))
+    for stim in range(3):  # y, i, q birim girisleri
+        yv, iv, qv = [1.0 if stim == j else 0.0 for j in range(3)]
+        for burst in range(NTSC_BURSTS):
+            for a, (offset, negate, kk) in enumerate(NTSC_PIXELS):
+                yy = yv * fringing * negate
+                ic0 = (iv + yy) * kk[0]; qc1 = (qv + yy) * kk[1]
+                ic2 = (iv - yy) * kk[2]; qc3 = (qv - yy) * kk[3]
+                factor = artifacts * negate
+                ii = iv * factor
+                yc0 = (yv + ii) * kk[0]; yc2 = (yv - ii) * kk[2]
+                qq = qv * factor
+                yc1 = (yv + qq) * kk[1]; yc3 = (yv - qq) * kk[3]
+                k = offset
+                for n in range(NTSC_KERNEL):
+                    i_ = kern[k] * ic0 + kern[k + 2] * ic2
+                    q_ = kern[k + 1] * qc1 + kern[k + 3] * qc3
+                    y_ = (kern[k + NTSC_SIZE] * yc0 + kern[k + NTSC_SIZE + 1] * yc1 +
+                          kern[k + NTSC_SIZE + 2] * yc2 + kern[k + NTSC_SIZE + 3] * yc3)
+                    if k < NTSC_SIZE * 2 * (NTSC_OUT - 1):
+                        k += NTSC_SIZE * 2 - 1
+                    else:
+                        k -= NTSC_SIZE * 2 * (NTSC_OUT - 1) + 2
+                    tr = to_rgb[burst]
+                    K[burst, a, n, 0, stim] = y_ + tr[0] * i_ + tr[1] * q_
+                    K[burst, a, n, 1, stim] = y_ + tr[2] * i_ + tr[3] * q_
+                    K[burst, a, n, 2, stim] = y_ + tr[4] * i_ + tr[5] * q_
+            # sonraki burst icin girisi -120 derece dondur
+            # (sabit birim girisler icin her burst'te i,q yeniden donuyor)
+    # girisin (i,q) cifti her burst'te -120 derece doner: ROTATE_IQ(i, q, -.866025, -.5)
+    rot = np.array([[1, 0, 0], [0, -0.5, 0.866025], [0, -0.866025, -0.5]])  # (y,i,q) -> (y,i',q')
+    for burst in range(1, NTSC_BURSTS):
+        R = np.linalg.matrix_power(rot, burst)
+        K[burst] = K[burst] @ R
+    # correct_errors: duz renk tam o renk cikana kadar hatayi 4 kernel girdisine dagit
+    D0 = np.array([[1, DECODER[0], DECODER[1]], [1, DECODER[2], DECODER[3]], [1, DECODER[4], DECODER[5]]])
+    for burst in range(NTSC_BURSTS):
+        Kb = K[burst]
+        for i in range(7):
+            total = (Kb[0, i] + Kb[1, (i + 12) % 14] + Kb[2, (i + 10) % 14] +
+                     Kb[0, i + 7] + Kb[1, i + 5] + Kb[2, i + 3])
+            fix = (D0 - total) / 4
+            Kb[0, i] += fix; Kb[0, i + 7] += fix; Kb[1, i + 5] += fix; Kb[2, i + 3] += fix
+    return K
+
+
+def ntsc_filter(image, line_phase=0, columns=NTSC_COLUMNS):
+    """Resmi `columns` sutuna indirip Blargg NTSC'den gecirir; ayni boyutta RGB doner.
+    Kenarlar cogaltilir (filtre siyahtan baslamasin), filtrenin yatay gecikmesi geri alinir."""
+    tables = ntsc_tables()
+    width, height = image.size
+    pad = 3 * round(columns / 64)
+    small = np.asarray(image.convert("RGB").resize((columns, height), Image.BOX), dtype=np.float64) / 255
+    small = np.pad(small, ((0, 0), (pad, pad), (0, 0)), mode="edge")
+    n_in = columns + 2 * pad
+    red, green, blue = small[..., 0], small[..., 1], small[..., 2]
+    yiq = np.stack([0.299 * red + 0.587 * green + 0.114 * blue,
+                    0.596 * red - 0.275 * green - 0.321 * blue,
+                    0.212 * red - 0.523 * green + 0.311 * blue], -1)
+    chunks = (n_in - 1) // 3 + 1  # 3 giris pikseli -> 7 cikis pikseli
+    stream = np.zeros((height, 3 * (chunks + 2) + 12, 3))
+    stream[:, 3:3 + n_in] = yiq
+
+    def pixel(offset, n):  # n. parcanin A(1)/B(2)/C(3) pikseli
+        return stream[:, 3 * (np.arange(chunks) + n) + offset + 3]
+
+    out = np.zeros((height, chunks, 7, 3))
+    rows = (np.arange(height) * 240 // height + line_phase) % NTSC_BURSTS  # her satirin burst fazi
+    a0, a1 = pixel(1, 0), pixel(1, -1)
+    b0, b1, b2 = pixel(2, 0), pixel(2, -1), pixel(2, -2)
+    c0, c1, c2 = pixel(3, 0), pixel(3, -1), pixel(3, -2)
+    for burst in range(NTSC_BURSTS):
+        sel = rows == burst
+        if not sel.any():
+            continue
+        kernel = tables[burst]
+        for x in range(7):  # nes_ntsc_blit'teki RGB_OUT: 6 piksel katkisi toplanir
+            terms = ((0, x, a0), (1, (x + 12) % 14, b1 if x < 2 else b0), (2, (x + 10) % 14, c1 if x < 4 else c0),
+                     (0, x + 7, a1), (1, x + 5, b2 if x < 2 else b1), (2, x + 3, c2 if x < 4 else c1))
+            for align, index, source in terms:
+                out[sel, :, x, :] += source[sel] @ kernel[align, index].T
+    result = np.clip(out.reshape(height, chunks * 7, 3), 0, 1)
+    start = pad * 7 // 3 + 5  # 5 = filtrenin yatay gecikmesi
+    result = result[:, start:start + round(columns * 7 / 3)]
+    return Image.fromarray((result * 255 + 0.5).astype(np.uint8)).resize((width, height), Image.BICUBIC)
 
 
 def ntsc_filter_basic(image):
@@ -1023,7 +1157,7 @@ class Launcher:
             return self.filtered[key]
         image = self.render(page, drawn, color)
         if self.ntsc:
-            image = ntsc_filter(image)
+            image = ntsc_filter(image) if np is not None else ntsc_filter_basic(image)
         if drawn != size:
             image = image.resize(size, Image.BICUBIC)
         if self.ntsc:
