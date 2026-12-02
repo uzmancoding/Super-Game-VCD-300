@@ -13,11 +13,7 @@ from functools import lru_cache
 from pathlib import Path
 from tkinter import messagebox
 
-try:
-    import numpy as np
-except ImportError:  # numpy yoksa daha basit efekt kullanilir
-    np = None
-from PIL import Image, ImageChops, ImageDraw, ImageFont, ImageStat, ImageTk
+from PIL import Image, ImageDraw, ImageFont, ImageStat, ImageTk
 
 # exe olarak derlenince roms ve emulator exe'nin yaninda dursun
 BASE = Path(sys.executable if getattr(sys, "frozen", False) else __file__).resolve().parent
@@ -36,7 +32,7 @@ BACKGROUNDS = BASE / "Backgrounds"  # 1.jpg, 2.jpg ... sayfa sirasiyla doner
 PAGES_FILE = BASE / "pages.txt"  # sayfa sayfa oyun listesi; listede olmayan romlar en sondaki sayfalara eklenir
 CONFIG_FILE = BASE / "settings.ini"  # yoksa ilk acilista olusturulur
 CONFIG_TEMPLATE = """; Super Game VCD 300 ayarlari
-; Degistirince launcher'i yeniden ac ya da menude F5'e bas.
+; Degistirince launcher'i yeniden ac.
 
 [ayarlar]
 ; default = pages.txt'deki hazir oyun listesi ve sirasi
@@ -47,7 +43,7 @@ List = default
 ; 16:9 = menu ekrani/pencereyi doldurur; oyunlar tam ekranda 16:9, pencerede 4:3
 AspectRatio = 4:3
 
-; on  = NTSC (blargg) filtresi: launcher menusu ve oyunlar eski TV gibi (renk tasmasi, hafif yumusak) gorunur
+; on  = oyunlar Mesen'in NTSC (blargg) filtresiyle acilir
 ; off = filtre yok, duz goruntu
 Filter = off
 """
@@ -187,221 +183,6 @@ def load_settings(path):
 
 
 MESEN_FILTER = "NtscBlargg"  # Mesen'in ayar dosyasindaki "NTSC (blargg)" adi
-
-
-# --- NTSC (blargg): Shay Green'in nes_ntsc 0.2.2 kutuphanesinin (LGPL) numpy'a cevirisi ---
-NTSC_HALF = 16
-NTSC_SIZE = NTSC_HALF * 2 + 1  # filtre cekirdegi uzunlugu
-NTSC_IN, NTSC_OUT = 8, 7  # 8 sinyal ornegi -> 7 cikis pikseli
-NTSC_BURSTS = NTSC_ALIGNS = 3
-NTSC_KERNEL = 14
-NTSC_COLUMNS = 512  # goruntu yatayda bu kadar sutuna indirilip filtrelenir: 256 = gercek NES (cok bulanik), 512 = yazi okunur
-PI = math.pi
-DECODER = (0.956, 0.621, -0.272, -0.647, -1.105, 1.702)
-
-
-def ntsc_filters():
-    kernels = [0.0] * (NTSC_SIZE * 2)
-    # luma (y): sinc + blackman, sharpness=0, resolution=0
-    rolloff = 1.0
-    maxh = 32.0
-    pow_a_n = rolloff ** maxh
-    to_angle = PI / maxh * 0.20 * (1 * 1 + 1)
-    base = NTSC_SIZE * 3 // 2 - NTSC_HALF
-    kernels[NTSC_SIZE * 3 // 2] = maxh
-    for i in range(NTSC_HALF * 2 + 1):
-        x = i - NTSC_HALF
-        angle = x * to_angle
-        if x or pow_a_n > 1.056 or pow_a_n < 0.981:
-            rc = rolloff * math.cos(angle)
-            num = 1 - rc - pow_a_n * math.cos(maxh * angle) + pow_a_n * rolloff * math.cos((maxh - 1) * angle)
-            den = 1 - rc - rc + rolloff * rolloff
-            kernels[base + i] = num / den - 0.5
-    total = 0.0
-    for i in range(NTSC_HALF * 2 + 1):
-        x = PI * 2 / (NTSC_HALF * 2) * i
-        blackman = 0.42 - 0.5 * math.cos(x) + 0.08 * math.cos(x * 2)
-        kernels[base + i] *= blackman
-        total += kernels[base + i]
-    for i in range(NTSC_HALF * 2 + 1):
-        kernels[base + i] *= 1.0 / total
-    # chroma (iq): gaussian, bleed=0
-    cutoff_factor = -0.03125
-    cutoff = cutoff_factor - 0.65 * cutoff_factor * 0.0
-    for i in range(-NTSC_HALF, NTSC_HALF + 1):
-        kernels[NTSC_SIZE // 2 + i] = math.exp(i * i * cutoff)
-    for ph in range(2):
-        s = sum(kernels[x] for x in range(ph, NTSC_SIZE, 2))
-        for x in range(ph, NTSC_SIZE, 2):
-            kernels[x] *= 1.0 / s
-    # rescale 8 -> 7
-    out, weight = [], 1.0
-    for _ in range(NTSC_OUT):
-        remain = 0.0
-        weight -= 1.0 / NTSC_IN
-        for i in range(NTSC_SIZE * 2):
-            cur = kernels[i]
-            m = cur * weight
-            out.append(m + remain)
-            remain = cur - m
-    return out
-
-
-def ntsc_div(a, b):  # C tamsayi bolmesi (sifira dogru)
-    q = abs(a) // abs(b)
-    return q if (a >= 0) == (b >= 0) else -q
-
-
-def ntsc_pixel_offset(ntsc, scaled):
-    n2 = ntsc - ntsc_div(scaled, NTSC_OUT) * NTSC_IN
-    s2 = (scaled + NTSC_OUT * 10) % NTSC_OUT
-    off = NTSC_SIZE // 2 + n2 + (1 if s2 != 0 else 0) + (NTSC_OUT - s2) % NTSC_OUT + NTSC_SIZE * 2 * s2
-    return off, 1.0 - ((ntsc + 100) & 2)
-
-
-NTSC_PIXELS = [(*ntsc_pixel_offset(-4, -9), (1, 1, .6667, 0)),
-          (*ntsc_pixel_offset(-2, -7), (.3333, 1, 1, .3333)),
-          (*ntsc_pixel_offset(0, -5), (0, .6667, 1, 1))]
-
-
-@lru_cache(maxsize=1)
-def ntsc_tables():
-    """K[burst][align][n] = (3 rgb x 3 yiq) matris; artifacts=fringing=1 (Mesen varsayilani)."""
-    kern = ntsc_filters()
-    artifacts = fringing = 1.0
-    sin60, cos60 = 0.866025, 0.5
-    # decoder: burst basina +120 derece donmus
-    s, c = 0.0, 1.0  # hue = 0
-    to_rgb = []
-    for _ in range(NTSC_BURSTS):
-        row = []
-        for k in range(3):
-            i_, q_ = DECODER[2 * k], DECODER[2 * k + 1]
-            row += [i_ * c - q_ * s, i_ * s + q_ * c]
-        to_rgb.append(row)
-        s, c = s * -0.5 - c * sin60, s * sin60 + c * -0.5  # ROTATE_IQ(s, c, .866025, -.5)
-    K = np.zeros((NTSC_BURSTS, NTSC_ALIGNS, NTSC_KERNEL, 3, 3))
-    for stim in range(3):  # y, i, q birim girisleri
-        yv, iv, qv = [1.0 if stim == j else 0.0 for j in range(3)]
-        for burst in range(NTSC_BURSTS):
-            for a, (offset, negate, kk) in enumerate(NTSC_PIXELS):
-                yy = yv * fringing * negate
-                ic0 = (iv + yy) * kk[0]; qc1 = (qv + yy) * kk[1]
-                ic2 = (iv - yy) * kk[2]; qc3 = (qv - yy) * kk[3]
-                factor = artifacts * negate
-                ii = iv * factor
-                yc0 = (yv + ii) * kk[0]; yc2 = (yv - ii) * kk[2]
-                qq = qv * factor
-                yc1 = (yv + qq) * kk[1]; yc3 = (yv - qq) * kk[3]
-                k = offset
-                for n in range(NTSC_KERNEL):
-                    i_ = kern[k] * ic0 + kern[k + 2] * ic2
-                    q_ = kern[k + 1] * qc1 + kern[k + 3] * qc3
-                    y_ = (kern[k + NTSC_SIZE] * yc0 + kern[k + NTSC_SIZE + 1] * yc1 +
-                          kern[k + NTSC_SIZE + 2] * yc2 + kern[k + NTSC_SIZE + 3] * yc3)
-                    if k < NTSC_SIZE * 2 * (NTSC_OUT - 1):
-                        k += NTSC_SIZE * 2 - 1
-                    else:
-                        k -= NTSC_SIZE * 2 * (NTSC_OUT - 1) + 2
-                    tr = to_rgb[burst]
-                    K[burst, a, n, 0, stim] = y_ + tr[0] * i_ + tr[1] * q_
-                    K[burst, a, n, 1, stim] = y_ + tr[2] * i_ + tr[3] * q_
-                    K[burst, a, n, 2, stim] = y_ + tr[4] * i_ + tr[5] * q_
-            # sonraki burst icin girisi -120 derece dondur
-            # (sabit birim girisler icin her burst'te i,q yeniden donuyor)
-    # girisin (i,q) cifti her burst'te -120 derece doner: ROTATE_IQ(i, q, -.866025, -.5)
-    rot = np.array([[1, 0, 0], [0, -0.5, 0.866025], [0, -0.866025, -0.5]])  # (y,i,q) -> (y,i',q')
-    for burst in range(1, NTSC_BURSTS):
-        R = np.linalg.matrix_power(rot, burst)
-        K[burst] = K[burst] @ R
-    # correct_errors: duz renk tam o renk cikana kadar hatayi 4 kernel girdisine dagit
-    D0 = np.array([[1, DECODER[0], DECODER[1]], [1, DECODER[2], DECODER[3]], [1, DECODER[4], DECODER[5]]])
-    for burst in range(NTSC_BURSTS):
-        Kb = K[burst]
-        for i in range(7):
-            total = (Kb[0, i] + Kb[1, (i + 12) % 14] + Kb[2, (i + 10) % 14] +
-                     Kb[0, i + 7] + Kb[1, i + 5] + Kb[2, i + 3])
-            fix = (D0 - total) / 4
-            Kb[0, i] += fix; Kb[0, i + 7] += fix; Kb[1, i + 5] += fix; Kb[2, i + 3] += fix
-    return K
-
-
-def ntsc_filter(image, line_phase=0, columns=NTSC_COLUMNS):
-    """Resmi `columns` sutuna indirip Blargg NTSC'den gecirir; ayni boyutta RGB doner.
-    Kenarlar cogaltilir (filtre siyahtan baslamasin), filtrenin yatay gecikmesi geri alinir."""
-    tables = ntsc_tables()
-    width, height = image.size
-    pad = 3 * round(columns / 64)
-    small = np.asarray(image.convert("RGB").resize((columns, height), Image.BOX), dtype=np.float64) / 255
-    small = np.pad(small, ((0, 0), (pad, pad), (0, 0)), mode="edge")
-    n_in = columns + 2 * pad
-    red, green, blue = small[..., 0], small[..., 1], small[..., 2]
-    yiq = np.stack([0.299 * red + 0.587 * green + 0.114 * blue,
-                    0.596 * red - 0.275 * green - 0.321 * blue,
-                    0.212 * red - 0.523 * green + 0.311 * blue], -1)
-    chunks = (n_in - 1) // 3 + 1  # 3 giris pikseli -> 7 cikis pikseli
-    stream = np.zeros((height, 3 * (chunks + 2) + 12, 3))
-    stream[:, 3:3 + n_in] = yiq
-
-    def pixel(offset, n):  # n. parcanin A(1)/B(2)/C(3) pikseli
-        return stream[:, 3 * (np.arange(chunks) + n) + offset + 3]
-
-    out = np.zeros((height, chunks, 7, 3))
-    rows = (np.arange(height) * 240 // height + line_phase) % NTSC_BURSTS  # her satirin burst fazi
-    a0, a1 = pixel(1, 0), pixel(1, -1)
-    b0, b1, b2 = pixel(2, 0), pixel(2, -1), pixel(2, -2)
-    c0, c1, c2 = pixel(3, 0), pixel(3, -1), pixel(3, -2)
-    for burst in range(NTSC_BURSTS):
-        sel = rows == burst
-        if not sel.any():
-            continue
-        kernel = tables[burst]
-        for x in range(7):  # nes_ntsc_blit'teki RGB_OUT: 6 piksel katkisi toplanir
-            terms = ((0, x, a0), (1, (x + 12) % 14, b1 if x < 2 else b0), (2, (x + 10) % 14, c1 if x < 4 else c0),
-                     (0, x + 7, a1), (1, x + 5, b2 if x < 2 else b1), (2, x + 3, c2 if x < 4 else c1))
-            for align, index, source in terms:
-                out[sel, :, x, :] += source[sel] @ kernel[align, index].T
-    result = np.clip(out.reshape(height, chunks * 7, 3), 0, 1)
-    start = pad * 7 // 3 + 5  # 5 = filtrenin yatay gecikmesi
-    result = result[:, start:start + round(columns * 7 / 3)]
-    return Image.fromarray((result * 255 + 0.5).astype(np.uint8)).resize((width, height), Image.BICUBIC)
-
-
-def ntsc_filter_basic(image):
-    """numpy yokken: NTSC (blargg) gorunumunun yaklasigi: parlaklik hafif yumusar, renk yatayda tasip kayar,
-    renk gecislerinde (kenarlarda) o tipik noktali/kareli parazit olusur."""
-    width, height = image.size
-    scale = width / W
-    luma, blue, red = image.convert("YCbCr").split()
-
-    def soft(channel, keep):  # yatayda cozunurlugu `keep` oranina dusurup geri buyutur
-        small = channel.resize((max(1, round(width * keep)), height), Image.BILINEAR)
-        return small.resize((width, height), Image.BICUBIC)
-
-    shift = max(1, round(1.5 * scale))  # renk parlakliga gore saga kayar (fringing)
-    chroma = 1 / 5  # renk bilgisi parlakligin ~1/5'i kadar keskin
-    blur_blue, blur_red = soft(blue, chroma), soft(red, chroma)
-    # renk kenarlari = parazitin cikacagi yerler
-    edge = ImageChops.add(ImageChops.difference(blue, blur_blue), ImageChops.difference(red, blur_red))
-    edge = edge.point(lambda value: min(255, value * 3))
-    # kareli desen: her satirda faz degisir
-    cell = max(1, round(scale))
-    row = Image.new("L", (width, 1))
-    row.putdata([255 if (x // cell) % 2 else 0 for x in range(width)])
-    flipped = ImageChops.invert(row)
-    pattern = Image.new("L", (width, height))
-    for y in range(height):
-        pattern.paste(flipped if y % 2 else row, (0, y))
-    inverse = ImageChops.invert(pattern)
-    plus = ImageChops.multiply(edge, pattern)
-    minus = ImageChops.multiply(edge, inverse)
-    luma = ImageChops.subtract(ImageChops.add(soft(luma, 0.88), plus.point(lambda v: v // 2)),
-                               minus.point(lambda v: v // 2))
-    blue = ImageChops.offset(blur_blue, shift, 0)
-    red = ImageChops.offset(blur_red, shift, 0)
-    blue = ImageChops.subtract(ImageChops.add(blue, minus.point(lambda v: v // 3)), plus.point(lambda v: v // 3))
-    red = ImageChops.subtract(ImageChops.add(red, plus.point(lambda v: v // 3)), minus.point(lambda v: v // 3))
-    return Image.merge("YCbCr", (luma, blue, red)).convert("RGB")
 
 
 def set_mesen_filter(on):
@@ -843,7 +624,10 @@ def rename_game_window(pid, name):
 class Launcher:
     def __init__(self, root):
         self.root = root
-        self.load_config()
+        settings = load_settings(CONFIG_FILE)  # liste, goruntu orani, oyun filtresi
+        self.wide = settings["wide"]
+        self.game_filter = settings["filter"]
+        self.games = load_files(ROMS, (".nes",)) if settings["custom"] else load_games(ROMS)
         self.controls = Controls(SETTINGS)
         self.index = first_game(self.games)
         self.backgrounds = load_backgrounds(BACKGROUNDS)
@@ -873,7 +657,7 @@ class Launcher:
         self.rows = {}  # ekrandaki oyunlarin yazi kutulari (640x480'e gore)
         self.lit = None  # sayfanin butun yazilari secim renginde hali
         self.levels = {}  # oyun sirasi -> renk gorunurlugu (0..1), sonmekte olanlar dahil
-        self.lit_until = {}  # oyun sirasi -> rengin sabit kalacagi an (mouse uzerindeyse sonsuz)
+        self.lit_until = {}  # oyun sirasi -> rengin sabit kalacagi an
         self.hover_row = None  # mouse'un uzerinde durdugu oyun
         self.glow_time = 0.0
         self.glow_job = None
@@ -890,7 +674,6 @@ class Launcher:
         root.minsize(W // 2, H // 2)
         self.fullscreen = True
         root.attributes("-fullscreen", True)
-        self.scale, self.dx, self.dy = 1.0, 0, 0
         self.canvas = tk.Canvas(root, width=W, height=H, bg="black", highlightthickness=0)
         self.canvas.pack(fill="both", expand=True)
         self.canvas.bind("<Configure>", lambda event: self.draw())
@@ -903,14 +686,6 @@ class Launcher:
         root.focus_force()
         self.draw()
         root.after(400, self.open_menu)
-
-    def load_config(self):
-        """settings.ini'ye gore oyun listesini ve goruntu oranini yukler."""
-        settings = load_settings(CONFIG_FILE)
-        self.wide = settings["wide"]
-        self.filtered = {}  # filtreli sayfalar
-        self.ntsc = settings["filter"]  # NTSC (blargg) filtresi acik mi
-        self.games = load_files(ROMS, (".nes",)) if settings["custom"] else load_games(ROMS)
 
     def hide_cursor(self):
         self.cursor_job = None
@@ -966,7 +741,7 @@ class Launcher:
         if self.hover_row is not None:
             row = self.hover_row  # sure hover basladigi andan sayilir, ayrilinca uzamaz
             if row in self.levels:
-                self.lit_until[row] = min(self.lit_until.get(row, math.inf), time.monotonic() + HOLD_MOUSE)
+                self.lit_until[row] = min(self.lit_until[row], time.monotonic() + HOLD_MOUSE)
             self.hover_row = None
 
     def release_hover(self):
@@ -1046,22 +821,18 @@ class Launcher:
         now = time.monotonic()
         step = (now - self.glow_time) / FADE_SECONDS
         self.glow_time = now
-        ticking = False  # sabit bekleyen (sonsuz) oyunlar icin zamanlayici gerekmez
         for index in list(self.levels):
-            until = self.lit_until.get(index, 0.0)
-            if now < until:
+            if now < self.lit_until[index]:
                 self.levels[index] = 1.0
-                ticking = ticking or until != math.inf
             else:
                 level = self.levels[index] - step
                 if level > 0:
                     self.levels[index] = level
-                    ticking = True
                 else:
                     del self.levels[index]
-                    self.lit_until.pop(index, None)
+                    del self.lit_until[index]
             self.paint_glow(index)
-        if ticking:
+        if self.levels:
             self.glow_job = self.root.after(16, self.glow)
 
     def paint_glow(self, index):
@@ -1132,7 +903,7 @@ class Launcher:
 
         text(56, 89, "GAME MENU", 29)
         if not any(game is not None for game in self.games):
-            text(85, 145, "'Roms' klasörüne .nes at, F5'e bas.", 18)
+            text(85, 145, "'Roms' klasörüne .nes at, launcher'ı yeniden aç.", 18)
         start = page * PER_PAGE
         for row, game in enumerate(self.games[start:start + PER_PAGE]):
             if game is None:  # listede var ama Roms'ta olmayan oyunun yeri bos kalir
@@ -1152,19 +923,8 @@ class Launcher:
         # sayfa hep 4:3 cizilir, esnek modda istenen boyuta stretch edilir
         wide_side = max(size[0], round(size[1] * W / H))
         drawn = (wide_side, max(1, round(wide_side * H / W)))
-        key = (page, drawn, color, size)
-        if key in self.filtered:  # filtre agir, ayni sayfa tekrar hesaplanmasin
-            return self.filtered[key]
         image = self.render(page, drawn, color)
-        if self.ntsc:
-            image = ntsc_filter(image) if np is not None else ntsc_filter_basic(image)
-        if drawn != size:
-            image = image.resize(size, Image.BICUBIC)
-        if self.ntsc:
-            if len(self.filtered) >= 6:
-                self.filtered.pop(next(iter(self.filtered)))
-            self.filtered[key] = image
-        return image
+        return image if drawn == size else image.resize(size, Image.BICUBIC)
 
     def draw(self):
         width, height = self.canvas.winfo_width(), self.canvas.winfo_height()
@@ -1349,11 +1109,6 @@ class Launcher:
             self.root.attributes("-fullscreen", self.fullscreen)
             if not self.fullscreen:
                 self.center_window()
-        elif key == "F5":
-            self.load_config()
-            self.index = first_game(self.games)
-            self.reset_glow()
-            self.flash_pending = True
         elif key == "Escape":
             self.root.destroy()
             return
@@ -1378,8 +1133,8 @@ class Launcher:
         aspect = "Widescreen" if self.wide and self.fullscreen else "Standard"
         options.append(f"--video.aspectRatio={aspect}")
         # filtre de her seferinde acikca yollanir: Mesen son ayari hatirlar, kapaliysa eski efekt kalmasin
-        options.append(f"--video.videoFilter={MESEN_FILTER if self.ntsc else 'None'}")
-        set_mesen_filter(self.ntsc)
+        options.append(f"--video.videoFilter={MESEN_FILTER if self.game_filter else 'None'}")
+        set_mesen_filter(self.game_filter)
         self.cover()
         try:
             self.process = subprocess.Popen(
@@ -1485,36 +1240,15 @@ class Launcher:
             self.root.after(int(RETURN_SECONDS * 1000), self.drop, self.curtain)
 
 
-def report():
-    """python launcher.py --check : listeyle Roms klasorunu karsilastirir."""
-    roms = load_files(ROMS, (".nes",))
-    layout = read_pages(PAGES_FILE)
-    games = load_games(ROMS)
-    print(f"Roms klasorunde {len(roms)} rom, {PAGES_FILE.name}'de {len(layout)} sayfa var.")
-    fixed = len(layout) * PER_PAGE
-    missing = [(i // PER_PAGE + 1, i % PER_PAGE + 1, layout[i // PER_PAGE][i % PER_PAGE])
-               for i in range(fixed) if games[i] is None and layout[i // PER_PAGE][i % PER_PAGE]]
-    print(f"\nListede olup Roms'ta bulunamayan ({len(missing)}):")
-    for page, row, name in missing:
-        print(f"  sayfa {page}, sira {row}: {name}")
-    print(f"\nListede olmayan, {len(layout) + 1}. sayfadan baslayan yeni oyunlar ({len(games) - fixed}):")
-    for i, rom in enumerate(games[fixed:]):
-        print(f"  sayfa {len(layout) + 1 + i // PER_PAGE}, sira {i % PER_PAGE + 1}: {rom.name}")
-
-
 if __name__ == "__main__":
-    if "--check" in sys.argv:
-        report()
-        sys.exit()
     ROMS.mkdir(exist_ok=True)
-    if sys.platform == "win32":  # yuksek DPI ekranda bulanik gorunmesin
+    if sys.platform == "win32":
         import ctypes
         try:
-            ctypes.windll.shcore.SetProcessDpiAwareness(1)
+            ctypes.windll.shcore.SetProcessDpiAwareness(1)  # yuksek DPI ekranda bulanik gorunmesin
         except (AttributeError, OSError):
             pass
-    if sys.platform == "win32":  # zamanlayici 15 ms yerine 1 ms hassas olsun: animasyon akar
-        ctypes.windll.winmm.timeBeginPeriod(1)
+        ctypes.windll.winmm.timeBeginPeriod(1)  # zamanlayici 15 ms yerine 1 ms hassas olsun: animasyon akar
     window = tk.Tk()
     Launcher(window)
     window.mainloop()
