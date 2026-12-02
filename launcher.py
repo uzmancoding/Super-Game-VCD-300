@@ -60,6 +60,7 @@ CURSOR_HIDE_SECONDS = 2.0  # menude mouse bu kadar durursa imlec gizlenir
 TEXT_COLOR = "#111111"
 SELECT_COLOR = "#c00000"   # secili oyunun rengi
 FADE_SECONDS = 0.25        # rengin sonme suresi (belirme aninda olur)
+WINDOW_RATIO = 0.76         # pencereli modda pencere yuksekligi / ekran yuksekligi
 HOLD_MOUSE = 2.0           # mouse ile secilen satir bu kadar sonra sonmeye baslar
 HOLD_KEY = 1.5             # klavye ile secilen satir bu kadar sonra sonmeye baslar
 ROW_TOP, ROW_HEIGHT = 133, 26  # listedeki ilk satirin ortasi ve satir araligi
@@ -615,7 +616,7 @@ class Launcher:
             root.iconbitmap(default=str(ICON))
         except tk.TclError:
             pass  # ikon bulunamazsa varsayilan kalir
-        root.geometry(f"{W}x{H}")  # pencereli moda donunce bu boyut
+        root.geometry("%dx%d" % self.window_size())  # pencereli moda donunce bu boyut
         root.minsize(W // 2, H // 2)
         self.fullscreen = True
         root.attributes("-fullscreen", True)
@@ -819,12 +820,18 @@ class Launcher:
             self.glow_items[index] = self.canvas.create_image(
                 x, y, image=self.glow_photos[index], anchor="nw")
 
+    def window_size(self):
+        """Pencereli modun varsayilan boyutu: ekran yuksekliginin %76'si kadar, 4:3."""
+        height = max(H, int(self.root.winfo_screenheight() * WINDOW_RATIO))
+        return height * 4 // 3, height
+
     def center_window(self):
-        """Pencereyi ekranin tam ortasina koyar."""
+        """Pencereyi varsayilan boyutta ekranin tam ortasina koyar."""
         self.root.update_idletasks()
-        x = max(0, (self.root.winfo_screenwidth() - W) // 2)
-        y = max(0, (self.root.winfo_screenheight() - H) // 2)
-        self.root.geometry(f"{W}x{H}+{x}+{y}")
+        width, height = self.window_size()
+        x = max(0, (self.root.winfo_screenwidth() - width) // 2)
+        y = max(0, (self.root.winfo_screenheight() - height) // 2)
+        self.root.geometry(f"{width}x{height}+{x}+{y}")
 
     def open_menu(self):
         self.ready = True
