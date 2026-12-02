@@ -724,6 +724,10 @@ class Launcher:
     # --- secim rengi: her oyunun kendi zamanlayicisi var ---
     def light(self, index, until):
         """Oyunu aninda renklendirir; `until` ani gecince sonmeye baslar."""
+        for other in [i for i in self.levels if i != index]:  # biri yanınca diğerleri anında söner
+            del self.levels[other]
+            self.lit_until.pop(other, None)
+            self.paint_glow(other)
         self.levels[index] = 1.0
         self.lit_until[index] = until
         self.start_glow()
