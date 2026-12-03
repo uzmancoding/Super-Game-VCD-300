@@ -517,37 +517,37 @@ def scanlines(size):
 
 
 def recolor(phases, plain, lit):
-    """Secili satir: kirmizi yazi filtreli sayfanin ustune biner; kenarlari da satir satir kayar."""
+    """Secili satir: sayfayla ayni filtre; sadece yazinin rengi bulanmasin diye yazida renk keskin birakilir."""
     scale = plain.width / W
+    # ayni filtre, ama yazida renk bulanmaz ve az kayar: yoksa kirmizi yaziyi birakip yanina kayar
+    sharp = ntsc(lit, blur=1, shift=1, zipper=1)
     mask = ImageChops.difference(plain.convert("RGB"), lit.convert("RGB")).getchannel("R")
     mask = mask.point(lambda value: min(255, value * 255 // 150))
-    mask = mask.filter(ImageFilter.Kernel((3, 3), [0, 0, 0, 1, 2, 1, 0, 0, 0], 4))  # kenarlar hafif yumusar
+    mask = mask.filter(ImageFilter.MaxFilter(2 * round(scale) + 1))
+    middle = round(1 * scale)
     even = scanlines(plain.size)
-    near, far = 0, max(1, round(2 * scale))
-    red = Image.new("RGB", plain.size, SELECT_COLOR)
     result = []
     for number, phase in enumerate(phases):
         stripes = even if number == 0 else ImageChops.invert(even)
-        moved = Image.composite(shifted(mask, near), shifted(mask, far), stripes)
-        ghost = shifted(moved, max(1, round(3 * scale))).point(lambda value: value * 22 // 100)
-        result.append(Image.composite(red, phase, ImageChops.lighter(moved, ghost)))
+        moved = Image.composite(shifted(mask, max(0, middle - 1)), shifted(mask, middle + 1), stripes)
+        result.append(Image.composite(sharp[number], phase, moved))
     return result
 
 
-def ntsc(image):
+def ntsc(image, blur=7, shift=6, zipper=2):
     """Eski TV (NTSC) taklidi; 2 faz doner. Renkler yatayda bulanip saga kayar, hafif hayalet olur.
     Fazlarda tek/cift satirlarin renk kaymasi yer degistirir: kenarlarda 'dot crawl' dalgalanmasi."""
     image = image.convert("RGB")
     width, height = image.size
     scale = width / W
     luma, blue, red = image.convert("YCbCr").split()
-    narrow = max(2, round(width / 7))
+    narrow = max(2, round(width / blur))
     luma = luma.filter(ImageFilter.Kernel((3, 3), [0, 0, 0, 1, 2, 1, 0, 0, 0], 4))
 
     def chroma(channel):
         soft = channel.resize((narrow, height), Image.BILINEAR).resize((width, height), Image.BICUBIC)
-        middle = round(6 * scale)  # ortalama renk kaymasi ekranla buyur, satirlar arasi fark sabit kalir
-        return shifted(soft, max(0, middle - 2)), shifted(soft, middle + 2)
+        middle = round(shift * scale)  # ortalama renk kaymasi ekranla buyur, satirlar arasi fark sabit kalir
+        return shifted(soft, max(0, middle - zipper)), shifted(soft, middle + zipper)
 
     (blue_near, blue_far), (red_near, red_far) = chroma(blue), chroma(red)
     even = scanlines(image.size)
@@ -1013,7 +1013,7 @@ class Launcher:
 
         text(56, 89, "GAME MENU", 29)
         if not any(game is not None for game in self.games):
-            text(85, 145, "No .nes games found on 'Roms' folder.", 18)
+            text(85, 145, "'Roms' klasörüne .nes at, launcher'ı yeniden aç.", 18)
         start = page * PER_PAGE
         for row, game in enumerate(self.games[start:start + PER_PAGE]):
             if game is None:  # listede var ama Roms'ta olmayan oyunun yeri bos kalir
