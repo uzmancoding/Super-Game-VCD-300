@@ -516,7 +516,25 @@ def scanlines(size):
     return pattern.resize((width, count * STRIPE), Image.NEAREST).crop((0, 0, width, height))
 
 
-def ntsc(image, blur=1, shift=1, zipper=1):
+def recolor(phases, plain, lit):
+    """Secili satir: sayfayla ayni filtre; sadece yazinin rengi bulanmasin diye yazida renk keskin birakilir."""
+    scale = plain.width / W
+    # ayni filtre, ama yazida renk bulanmaz ve az kayar: yoksa kirmizi yaziyi birakip yanina kayar
+    sharp = ntsc(lit, blur=1, shift=1, zipper=1)
+    mask = ImageChops.difference(plain.convert("RGB"), lit.convert("RGB")).getchannel("R")
+    mask = mask.point(lambda value: min(255, value * 255 // 150))
+    mask = mask.filter(ImageFilter.MaxFilter(2 * round(scale) + 1))
+    middle = round(1 * scale)
+    even = scanlines(plain.size)
+    result = []
+    for number, phase in enumerate(phases):
+        stripes = even if number == 0 else ImageChops.invert(even)
+        moved = Image.composite(shifted(mask, max(0, middle - 1)), shifted(mask, middle + 1), stripes)
+        result.append(Image.composite(sharp[number], phase, moved))
+    return result
+
+
+def ntsc(image, blur=7, shift=6, zipper=2):
     """Eski TV (NTSC) taklidi; 2 faz doner. Renkler yatayda bulanip saga kayar, hafif hayalet olur.
     Fazlarda tek/cift satirlarin renk kaymasi yer degistirir: kenarlarda 'dot crawl' dalgalanmasi."""
     image = image.convert("RGB")
@@ -1054,7 +1072,7 @@ class Launcher:
             plain = self.page_image(page, size, False)
             red = self.page_image(page, size, True)  # yazilarin kirmizi hali: secilince bu belirir
             shots = ntsc(plain) if self.game_filter else [plain]
-            lits = ntsc(red) if self.game_filter else [red]
+            lits = recolor(shots, plain, red) if self.game_filter else [red]
             self.target, self.lit = shots[0], lits[0]
             self.phases = list(zip(shots, lits))
         if new_page:  # acilista ve sayfa degisince gecis baslar
