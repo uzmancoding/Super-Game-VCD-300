@@ -13,7 +13,7 @@ from functools import lru_cache
 from pathlib import Path
 from tkinter import messagebox
 
-from PIL import Image, ImageDraw, ImageFont, ImageStat, ImageTk
+from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageFont, ImageStat, ImageTk
 
 # exe olarak derlenince roms ve emulator exe'nin yaninda dursun
 BASE = Path(sys.executable if getattr(sys, "frozen", False) else __file__).resolve().parent
@@ -492,6 +492,33 @@ def load_about(folder):
     return background, filled, disc.getchannel("A"), label
 
 
+def shifted(image, dx):
+    """Resmi sagda dx piksel kaydirir; acilan sol serit kenar sutunuyla dolar."""
+    if dx <= 0:
+        return image
+    moved = ImageChops.offset(image, dx, 0)
+    edge = image.crop((0, 0, 1, image.height)).resize((dx, image.height))
+    moved.paste(edge, (0, 0))
+    return moved
+
+
+def ntsc(image):
+    """Eski TV (NTSC) taklidi: renkler yatayda bulanip saga kayar, hafif hayalet; yazi okunur kalir."""
+    image = image.convert("RGB")
+    width, height = image.size
+    scale = width / W
+    luma, blue, red = image.convert("YCbCr").split()
+    narrow = max(2, round(width / 7))
+
+    def chroma(channel):
+        soft = channel.resize((narrow, height), Image.BILINEAR).resize((width, height), Image.BICUBIC)
+        return shifted(soft, round(6 * scale))
+
+    luma = luma.filter(ImageFilter.Kernel((3, 3), [0, 0, 0, 1, 2, 1, 0, 0, 0], 4))
+    out = Image.merge("YCbCr", (luma, chroma(blue), chroma(red))).convert("RGB")
+    return Image.blend(out, shifted(out, max(1, round(3 * scale))), 0.18)
+
+
 def overlay_lut(blend):
     """Photoshop "overlay" karisiminin tek renk kanali icin tablosu."""
     return [round(2 * base * blend / 255) if base < 128
@@ -507,17 +534,21 @@ class About:
     LABEL_CENTER = (207.6, 179.9)  # d4.png icinde "D4" ortasi; buyutursen yazi sola / yukari kayar
     pool = None
 
-    def __init__(self, assets, size, wide):
+    def __init__(self, assets, size, wide, retro=False):
         background, filled, mask, label = assets
         if not wide:  # 16:9 arkaplanin ortasi 4:3 olarak kirpilir
             width = round(background.height * W / H)
             left = (background.width - width) // 2
             background = background.crop((left, 0, left + width, background.height))
         self.page = background.resize(size, Image.LANCZOS)
+        if retro:
+            self.page = ntsc(self.page)
         diameter = min(size) * DISC_FILL
         scale = diameter / filled.width
         disc_size = (max(1, round(filled.width * scale)), max(1, round(filled.height * scale)))
         self.disc = filled.resize(disc_size, Image.LANCZOS)
+        if retro:  # disk donmeden once filtrelenir: kareler basina filtre maliyeti olmaz
+            self.disc = ntsc(self.disc)
         self.mask = mask.resize(disc_size, Image.LANCZOS)
         self.pivot = (self.PIVOT[0] * scale, self.PIVOT[1] * scale)
         self.origin = ((size[0] - disc_size[0]) // 2, (size[1] - disc_size[1]) // 2)
@@ -903,7 +934,7 @@ class Launcher:
 
         text(56, 89, "GAME MENU", 29)
         if not any(game is not None for game in self.games):
-            text(85, 145, "No .nes games found on 'Roms' folder.", 18)
+            text(85, 145, "No games found on 'Roms' folder.", 18)
         start = page * PER_PAGE
         for row, game in enumerate(self.games[start:start + PER_PAGE]):
             if game is None:  # listede var ama Roms'ta olmayan oyunun yeri bos kalir
@@ -924,7 +955,9 @@ class Launcher:
         wide_side = max(size[0], round(size[1] * W / H))
         drawn = (wide_side, max(1, round(wide_side * H / W)))
         image = self.render(page, drawn, lit)
-        return image if drawn == size else image.resize(size, Image.BICUBIC)
+        if drawn != size:
+            image = image.resize(size, Image.BICUBIC)
+        return ntsc(image) if self.game_filter else image
 
     def draw(self):
         width, height = self.canvas.winfo_width(), self.canvas.winfo_height()
@@ -950,7 +983,7 @@ class Launcher:
         if self.about_open:
             key = (size, self.wide)
             if self.about is None or self.about_key != key:
-                self.about = About(self.about_assets, size, self.wide)
+                self.about = About(self.about_assets, size, self.wide, self.game_filter)
                 self.about_key = key
             self.rows = {}
             self.target = self.about.still(self.angle)
