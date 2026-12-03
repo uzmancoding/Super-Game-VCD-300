@@ -517,11 +517,21 @@ def scanlines(size):
 
 
 def recolor(phases, plain, lit):
-    """Secili satir: filtreli sayfanin ustune kirmizi yazi biner (renk sis gibi dagilmasin)."""
+    """Secili satir: kirmizi yazi filtreli sayfanin ustune biner; kenarlari da satir satir kayar."""
+    scale = plain.width / W
     mask = ImageChops.difference(plain.convert("RGB"), lit.convert("RGB")).getchannel("R")
     mask = mask.point(lambda value: min(255, value * 255 // 150))
+    mask = mask.filter(ImageFilter.Kernel((3, 3), [0, 0, 0, 1, 2, 1, 0, 0, 0], 4))  # kenarlar hafif yumusar
+    even = scanlines(plain.size)
+    near, far = 0, max(1, round(2 * scale))
     red = Image.new("RGB", plain.size, SELECT_COLOR)
-    return [Image.composite(red, phase, mask) for phase in phases]
+    result = []
+    for number, phase in enumerate(phases):
+        stripes = even if number == 0 else ImageChops.invert(even)
+        moved = Image.composite(shifted(mask, near), shifted(mask, far), stripes)
+        ghost = shifted(moved, max(1, round(3 * scale))).point(lambda value: value * 22 // 100)
+        result.append(Image.composite(red, phase, ImageChops.lighter(moved, ghost)))
+    return result
 
 
 def ntsc(image):
@@ -1003,7 +1013,7 @@ class Launcher:
 
         text(56, 89, "GAME MENU", 29)
         if not any(game is not None for game in self.games):
-            text(85, 145, "'Roms' klasörüne .nes at, launcher'ı yeniden aç.", 18)
+            text(85, 145, "No .nes games found on 'Roms' folder.", 18)
         start = page * PER_PAGE
         for row, game in enumerate(self.games[start:start + PER_PAGE]):
             if game is None:  # listede var ama Roms'ta olmayan oyunun yeri bos kalir
